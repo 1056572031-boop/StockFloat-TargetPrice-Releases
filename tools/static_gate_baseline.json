@@ -21,10 +21,7 @@
   "mypy:sf_notify.py:var-annotated": 2,
   "mypy:sf_quote.py:assignment": 2,
   "mypy:sf_quote.py:var-annotated": 3,
-  "mypy:sf_system_alert.py:assignment": 1,
-  "mypy:sf_system_alert.py:misc": 1,
-  "mypy:sf_system_alert.py:var-annotated": 1,
-  "mypy:sf_ui_render.py:attr-defined": 76,
+  "mypy:sf_ui_render.py:attr-defined": 70,
   "mypy:sf_ui_render.py:call-overload": 3,
   "mypy:sf_ui_render.py:has-type": 6,
   "mypy:sf_ui_render.py:index": 1,
@@ -79,5 +76,5 @@
   "mypy:tools/verify_bundle_consts.py:var-annotated": 1,
   "ruff:stock_float_window.py:F401": 9
  },
- "total": 302
+ "total": 293
 }

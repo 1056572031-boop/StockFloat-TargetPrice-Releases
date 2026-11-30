@@ -20,7 +20,9 @@
 4. 启动关键路径减负：pyobjc 延迟导入、UI 首拍间隔 16ms、崩溃检查后移。
 """
 import ast
+import datetime
 import inspect
+import json
 import os
 import sys
 import tempfile
@@ -30,6 +32,7 @@ from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from PyQt6.QtWidgets import QApplication
+from PyQt6.QtCore import QRectF
 
 import sf_config
 import sf_constants
@@ -37,6 +40,7 @@ import sf_notify
 import sf_quote
 import sf_ui_render
 import stock_float_window as m
+from tests._base import fixed_clock
 
 
 # =====================================================================
@@ -168,11 +172,13 @@ class _SnapshotBase(unittest.TestCase):
             else:
                 os.environ[k] = v
 
-    def _make_win(self):
+    def _make_win(self, code="sh600519"):
         with patch.object(m, "load_config",
-                          return_value=("sh600519", 100, 100, 224, "translucent")), \
+                          return_value=(code, 100, 100, 224, "translucent")), \
              patch.object(m, "save_config", lambda *a, **k: None), \
              patch.object(sf_quote, "http_get", lambda *a, **k: ""), \
+             patch.object(m.FloatWindow, "_fetch_quote", lambda self: None), \
+             patch.object(m.FloatWindow, "_fetch_minute", lambda self: None), \
              patch.object(m, "start_icon_worker", lambda: None), \
              patch.object(m.FloatWindow, "_force_top", lambda self: None), \
              patch.object(m.FloatWindow, "_setup_reopen_handler", lambda self: None):
@@ -191,6 +197,16 @@ class _SnapshotBase(unittest.TestCase):
 
 
 class TestLastQuoteSnapshot(_SnapshotBase):
+
+    def _write_legacy_snapshot(self, code, quote, points, day="2026-09-11"):
+        with open(self._env["SF_LAST_QUOTE_PATH"], "w", encoding="utf-8") as fh:
+            json.dump({"code": code, "day": day, "quote": quote, "minute": points}, fh)
+
+    def _fixed_market_clock(self):
+        return fixed_clock(
+            datetime.datetime(2026, 9, 11, 10, 0),
+            module_names=("sf_quote", "sf_scheduler", "targets", "stock_float_window"),
+        )
 
     def test_cache_path_isolated_from_config(self):
         """快照必须独立于 config.json —— 行情每秒在变，不能高频重写用户配置。"""
@@ -229,6 +245,85 @@ class TestLastQuoteSnapshot(_SnapshotBase):
             self.assertEqual(win.quote["name"], "贵州茅台")
         finally:
             win.close()
+
+    def test_legacy_index_cache_keeps_price_points_but_hides_unknown_average(self):
+        """旧缓存无法证明均价来源时，指数只恢复价格，不能恢复来源不明的均价线。"""
+        self._write_legacy_snapshot(
+            "sh000001",
+            {"name": "上证指数", "code": "000001", "price": "3600.00",
+             "pct": "1.23", "high": "3610.00", "low": "3590.00"},
+            [["0930", 3590.0, 2560.0], ["0931", 3600.0, 2560.0]])
+        with self._fixed_market_clock():
+            win = self._make_win("sh000001")
+        try:
+            self.assertTrue(getattr(win, "_seeded_from_cache", False))
+            self.assertEqual(win.minute_points,
+                             [("0930", 3590.0, None), ("0931", 3600.0, None)])
+            metrics = win._chart_metrics(  # discipline-ok(R5): 图表纵轴的私有 seam 只能通过此窗口内部计算口验证
+                win.minute_points, QRectF(0, 0, 200, 100))
+            self.assertGreater(metrics["lo"], 3500.0,
+                               "旧指数均价 2560 纳入纵轴时会把下界拉低")
+        finally:
+            win.close()
+
+    def test_bare_index_cache_hides_unknown_average(self):
+        self._write_legacy_snapshot(
+            "399006",
+            {"name": "创业板指", "code": "399006", "price": "2214.00", "pct": "1.23"},
+            [["0930", 2213.12, 2560.0], ["0931", 2214.0, 2560.0]])
+        with self._fixed_market_clock():
+            win = self._make_win("399006")
+        try:
+            self.assertEqual(win.minute_points,
+                             [("0930", 2213.12, None), ("0931", 2214.0, None)])
+            metrics = win._chart_metrics(  # discipline-ok(R5): 图表纵轴通过窗口内部计算口观察
+                win.minute_points, QRectF(0, 0, 200, 100))
+            self.assertLess(metrics["hi"], 2300.0)
+        finally:
+            win.close()
+
+    def test_legacy_same_number_stock_cache_keeps_average(self):
+        """普通股票即使与指数同号，旧缓存已有均价也必须保留。"""
+        self._write_legacy_snapshot(
+            "sz000001",
+            {"name": "平安银行", "code": "000001", "price": "11.54",
+             "pct": "1.23", "high": "11.60", "low": "11.40"},
+            [["0930", 11.50, 11.45]])
+        with self._fixed_market_clock():
+            win = self._make_win("sz000001")
+        try:
+            self.assertEqual(win.minute_points, [("0930", 11.50, 11.45)])
+        finally:
+            win.close()
+
+    def test_legacy_bare_code_cache_is_not_seeded_when_exchange_is_unknown(self):
+        """旧缓存与现代码都无交易所时，无法确认身份就不预填，避免同号串标的。"""
+        self._write_legacy_snapshot(
+            "000001",
+            {"name": "未知标的", "code": "000001", "price": "11.54",
+             "pct": "1.23"},
+            [["0930", 11.50, 11.45]])
+        with self._fixed_market_clock():
+            win = self._make_win("000001")
+        try:
+            self.assertFalse(getattr(win, "_seeded_from_cache", False))  # discipline-ok(R5): 首屏预填状态没有公开读取口
+            self.assertIsNone(win._disp_price)  # discipline-ok(R5): 首屏显示值就是被测输出状态
+            self.assertEqual(win.minute_points, [])  # discipline-ok(R5): 分时点集是首屏缓存的可观测结果
+        finally:
+            win.close()
+
+    def test_legacy_bare_code_does_not_seed_either_same_number_market(self):
+        self._write_legacy_snapshot(
+            "000001", {"name": "未知标的", "code": "000001", "price": "11.54", "pct": "1.23"},
+            [["0930", 11.50, 11.45]])
+        for code in ("sh000001", "sz000001"):
+            with self.subTest(code=code), self._fixed_market_clock():
+                win = self._make_win(code)
+                try:
+                    self.assertIsNone(win.quote)
+                    self.assertEqual(win.minute_points, [])
+                finally:
+                    win.close()
 
     def test_seed_does_not_leak_into_decisions(self):
         """缓存价不得参与目标价/涨跌判定：_real_price 必须置 0。"""

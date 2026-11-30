@@ -14,11 +14,17 @@ from pathlib import Path
 from typing import Any, Callable
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "tools"))
-import sf_constants
-import quality_evidence as evidence
-import release_state
+if __package__:
+    import importlib
+    sf_constants = importlib.import_module("sf_constants")
+    from . import quality_evidence as evidence
+    from . import release_state
+else:
+    sys.path.insert(0, str(ROOT))
+    import importlib
+    sf_constants = importlib.import_module("sf_constants")
+    evidence = importlib.import_module("tools.quality_evidence")
+    release_state = importlib.import_module("tools.release_state")
 
 
 class EvidenceError(ValueError):

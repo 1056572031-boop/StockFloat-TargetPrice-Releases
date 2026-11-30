@@ -24,11 +24,16 @@ from pathlib import Path
 
 from nacl.signing import SigningKey
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from release_identity import MANIFEST_PATH, REPO, TAG  # noqa: E402
-from release_sequence import (load_ledger, mark_published,
-                              verify as verify_release_sequence,
-                              verify_rollback as verify_rollback_sequence)  # noqa: E402
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.release_identity import MANIFEST_PATH, REPO, TAG  # noqa: E402
+from tools.release_sequence import (load_ledger, mark_published,
+                                    verify as verify_release_sequence,
+                                    verify_rollback as verify_rollback_sequence)  # noqa: E402
+from tools import ota_protocol, release_anchor  # noqa: E402
+from tools import quality_evidence  # noqa: E402
 # v1.4.55 改名后走新清单；旧清单 `StockFloatTargetPrice-update.json` 留在仓库里
 # 冻结在 1.4.54 —— 已装旧版的客户端仍指它，删掉只会让旧版报错，留着不动最安全。
 API_ROOT = "https://api.github.com/repos/" + REPO
@@ -343,15 +348,7 @@ SOURCE_ROOT = Path(__file__).resolve().parents[1]
 
 
 def quality_module():
-    # 独立 CLI 和测试按路径加载时都使用同一份真实核验器。
-    import importlib.util
-    spec = importlib.util.spec_from_file_location(
-        "publish_quality_evidence", Path(__file__).with_name("quality_evidence.py"))
-    if spec is None or spec.loader is None:
-        raise ValueError("无法加载质量证据核验器")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return quality_evidence
 
 
 
@@ -584,6 +581,70 @@ def reuse_uploaded_archive(token, release, archive, archive_bytes):
                          "拒绝复用，也拒绝覆盖" % (len(remote), len(archive_bytes)))
     print("   续做：线上已有同名版本 ZIP，大小与字节都与本地快照一致，复用，不重新上传")
     return existing[0]
+
+
+def _observation_status(observe):
+    try:
+        value = observe()
+    except Exception:
+        return ota_protocol.RemoteAssetStatus.UNKNOWN
+    if isinstance(value, ota_protocol.RemoteAssetStatus):
+        return value
+    if type(value) is bool:
+        return (ota_protocol.RemoteAssetStatus.SAME if value
+                else ota_protocol.RemoteAssetStatus.DIFFERENT)
+    return ota_protocol.RemoteAssetStatus.UNKNOWN
+
+
+def run_ota_step(store, step, target, argv, action, candidate_bytes, operation,
+                 *, remote_reader=None, resume_value=None, observation=None):
+    """Record one irreversible OTA boundary and recheck completed receipt state."""
+    if store is None:
+        return operation()
+    if step in store.confirmed_steps():
+        if observation is not None:
+            status = _observation_status(observation)
+            if status is ota_protocol.RemoteAssetStatus.UNKNOWN:
+                raise SystemExit("unknown: 无法确认已收口 OTA 子步骤，停止续做")
+            if status is ota_protocol.RemoteAssetStatus.DIFFERENT:
+                raise SystemExit("different: 已收口 OTA 子步骤与候选不一致，拒绝覆盖")
+        elif candidate_bytes is None or remote_reader is None:
+            raise SystemExit("OTA receipt 已收口但没有可验证的远端读回，停止续做")
+        else:
+            status = ota_protocol.remote_asset_status(candidate_bytes, remote_reader)
+            if status is ota_protocol.RemoteAssetStatus.UNKNOWN:
+                raise SystemExit("unknown: 无法确认已收口 OTA 子步骤，停止续做")
+            if status is ota_protocol.RemoteAssetStatus.DIFFERENT:
+                raise SystemExit("different: 已收口 OTA 子步骤与候选不一致，拒绝覆盖")
+        return resume_value() if resume_value is not None else None
+    store.begin(step, target, argv, action)
+    try:
+        result = operation()
+    except KeyboardInterrupt:
+        raise
+    except BaseException:
+        store.finish(step, candidate_bytes=candidate_bytes, exit_code=1)
+        raise
+    store.finish(step, candidate_bytes=candidate_bytes)
+    return result
+
+
+def ota_receipt_store(path: Path | None, state_path: Path | None):
+    """Open a receipt only from the frozen state identity supplied by a caller."""
+    if path is None and state_path is None:
+        return None
+    if path is None or state_path is None:
+        raise SystemExit("OTA receipt 必须同时提供 --receipt-store 与 --release-state")
+    try:
+        import release_state
+        state = release_state.validate_frozen(SOURCE_ROOT, state_path, "released_pending_acceptance")
+        candidate = release_anchor.validate_frozen_candidate(SOURCE_ROOT, state)
+        return ota_protocol.OtaReceiptStore(
+            path, {"id": state["anchor_id"], "digest": state["anchor_digest"]},
+            release_anchor.candidate_digest(candidate),
+        )
+    except (OSError, ValueError, KeyError) as exc:
+        raise SystemExit("OTA receipt 身份无效：%s" % exc) from exc
 
 
 def upload_archive(token, release, archive, archive_bytes, resume=False, reuse_existing=False):
@@ -970,12 +1031,21 @@ def main():
                         help="发布序号账本路径（默认使用源码树 tools/release_sequence_ledger.json）")
     parser.add_argument("--public-assets", type=Path,
                         help="已上传公开资产的本地快照目录；用于 OTA 指针切换前的四资产读回")
+    parser.add_argument("--receipt-store", type=Path,
+                        help="冻结 anchor/candidate 绑定的 OTA 子步骤 receipt 路径")
+    parser.add_argument("--release-state", type=Path,
+                        help="绑定 --receipt-store 的冻结 release state")
     args = parser.parse_args()
     if args.rollback_to and not args.reason:
         raise SystemExit("--rollback-to 必须同时提供 --reason")
     if args.reason and not args.rollback_to:
         raise SystemExit("--reason 只能与 --rollback-to 一起使用")
     up, api = resolve_timeouts()
+    store = None
+    if args.receipt_store is not None:
+        store = ota_receipt_store(args.receipt_store, args.release_state)
+        if store.value.get("inflight") is not None:
+            raise SystemExit("OTA receipt 有 inflight 步骤，未知状态 fail-closed")
     print("   超时：版本 ZIP 上传 %.0f 秒（%s，默认 %.0f）/ 元数据与读回 %.0f 秒（%s）"
           % (up, UPLOAD_TIMEOUT_ENV, UPLOAD_TIMEOUT_DEFAULT, api, API_TIMEOUT_ENV))
     assets = args.assets.resolve()
@@ -1071,24 +1141,70 @@ def main():
                        item["sequence"] == metadata["release_sequence"]]
     if len(current_records) != 1 or current_records[0].get("status") not in ("allocated", "published"):
         raise SystemExit("发布账本身份在写入前已变化，拒绝发布")
-    asset = upload_archive(token, release, archive, archive_bytes,
-                           resume=args.resume, reuse_existing=reuse_existing)
-    if public_assets is not None:
-        release = load_release(token)
-        verify_public_release_assets(release, expected_version, public_assets, token)
-    # Bind the public release page before exposing the new manifest to clients.
-    release = update_release_body(token, release, notes)
-    # 新客户端的 raw 清单先切换：一旦它可见，ZIP 与公开说明已存在且已验证。
-    publish_manifest_pointer(token, manifest_bytes, expected_sha=checked_live_sha)
-    # 旧客户端仍从固定 Release 取清单；最后才替换这一枚小清单，不触碰历史 ZIP。
-    publish_legacy_manifest(token, load_release(token), manifest_bytes)
-    print("published_archive=%s" % asset["name"])
-    print("published_manifest_pointer=main/%s" % MANIFEST_PATH)
-    print("published_legacy_manifest=%s" % MANIFEST_PATH)
-    # 打印不等于生效：必须绕开 CDN 读回仓库里的那一份，版本对不上就中止发版。
-    verify_live_manifest(token, expected_version, manifest_bytes)
-    mark_published(SOURCE_ROOT / "tools" / "release_sequence_ledger.json",
-                   expected_version, metadata["release_sequence"])
+    if store is None:
+        # Compatibility path: preserve the historical publisher call sequence when
+        # no receipt was requested. Receipt mode below is the only path that adds
+        # per-boundary state and fail-closed observations.
+        asset = upload_archive(token, release, archive, archive_bytes,
+                               resume=args.resume, reuse_existing=reuse_existing)
+        if public_assets is not None:
+            release = load_release(token)
+            verify_public_release_assets(release, expected_version, public_assets, token)
+        # Bind the public release page before exposing the new manifest to clients.
+        release = update_release_body(token, release, notes)
+        # 新客户端的 raw 清单先切换：一旦它可见，ZIP 与公开说明已存在且已验证。
+        publish_manifest_pointer(token, manifest_bytes, expected_sha=checked_live_sha)
+        # 旧客户端仍从固定 Release 取清单；最后才替换这一枚小清单，不触碰历史 ZIP。
+        publish_legacy_manifest(token, load_release(token), manifest_bytes)
+        print("published_archive=%s" % asset["name"])
+        print("published_manifest_pointer=main/%s" % MANIFEST_PATH)
+        print("published_legacy_manifest=%s" % MANIFEST_PATH)
+        # 打印不等于生效：必须绕开 CDN 读回仓库里的那一份，版本对不上就中止发版。
+        verify_live_manifest(token, expected_version, manifest_bytes)
+        mark_published(SOURCE_ROOT / "tools" / "release_sequence_ledger.json",
+                       expected_version, metadata["release_sequence"])
+    else:
+        asset = run_ota_step(
+            store, "zip_upload_or_reuse", archive.name, sys.argv[1:], "upload_or_reuse", archive_bytes,
+            lambda: upload_archive(token, release, archive, archive_bytes,
+                                   resume=args.resume, reuse_existing=reuse_existing),
+            remote_reader=lambda: download_asset(token, next(
+                item for item in load_release(token).get("assets", []) if item.get("name") == archive.name)),
+            resume_value=lambda: next(item for item in load_release(token).get("assets", [])
+                                      if item.get("name") == archive.name),
+        )
+        run_ota_step(store, "zip_readback", archive.name, sys.argv[1:], "readback", archive_bytes,
+                     lambda: download_asset(token, asset) == archive_bytes or
+                     (_ for _ in ()).throw(SystemExit("ZIP 读回不一致")),
+                     remote_reader=lambda: download_asset(token, asset), resume_value=lambda: True)
+        if public_assets is not None:
+            release = load_release(token)
+            verify_public_release_assets(release, expected_version, public_assets, token)
+        run_ota_step(store, "release_body_update_readback", str(release.get("id", "release")), sys.argv[1:],
+                     "release_body_update_readback", manifest_bytes,
+                     lambda: update_release_body(token, release, notes))
+        run_ota_step(store, "manifest_pointer_update", MANIFEST_PATH, sys.argv[1:], "manifest_pointer_update",
+                     manifest_bytes, lambda: publish_manifest_pointer(token, manifest_bytes, expected_sha=checked_live_sha),
+                     observation=lambda: ota_protocol.remote_asset_status(
+                         manifest_bytes, lambda: _fetch_manifest_bytes(contents_ref_url("main"), token)
+                     ))
+        run_ota_step(store, "manifest_pointer_readback", MANIFEST_PATH, sys.argv[1:], "manifest_pointer_readback",
+                     manifest_bytes, lambda: verify_live_manifest(token, expected_version, manifest_bytes),
+                     observation=lambda: ota_protocol.remote_asset_status(
+                         manifest_bytes, lambda: _fetch_manifest_bytes(contents_ref_url("main"), token)
+                     ))
+        run_ota_step(store, "legacy_manifest_update_readback", MANIFEST_PATH, sys.argv[1:],
+                     "legacy_manifest_update_readback", manifest_bytes,
+                     lambda: publish_legacy_manifest(token, load_release(token), manifest_bytes))
+        print("published_archive=%s" % asset["name"])
+        print("published_manifest_pointer=main/%s" % MANIFEST_PATH)
+        print("published_legacy_manifest=%s" % MANIFEST_PATH)
+        run_ota_step(store, "live_manifest_final_readback", MANIFEST_PATH, sys.argv[1:],
+                     "live_manifest_final_readback", manifest_bytes,
+                     lambda: verify_live_manifest(token, expected_version, manifest_bytes))
+        run_ota_step(store, "sequence_mark_published", str(default_ledger), sys.argv[1:],
+                     "sequence_mark_published", None,
+                     lambda: mark_published(default_ledger, expected_version, metadata["release_sequence"]))
     print("   线上清单读回一致，发版可以宣布成功")
 
 

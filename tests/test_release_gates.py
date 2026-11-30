@@ -86,6 +86,11 @@ def _make_chain_tool_test(script):
     return test
 
 
+CHAIN_SELF_TEST_SKIPS = {
+    "release_session.py": "仅提供 hold-lock/stop-helper 生命周期入口，没有独立判据 self-test；其入口由 test_release_session 覆盖",
+}
+
+
 def stale_source_module(bundle, root=ROOT):
     """A matching version does not make a pre-edit dist bundle current."""
     from verify_card_corners import code_shape
@@ -277,6 +282,8 @@ class TestChainToolFactory(SFCase):
 
 
 for _chain_tool in chain_tools():
+    if _chain_tool in CHAIN_SELF_TEST_SKIPS:
+        continue
     setattr(ChainToolSelfTestCases, "test_self_test_%s" % _chain_tool[:-3],
             _make_chain_tool_test(_chain_tool))
 

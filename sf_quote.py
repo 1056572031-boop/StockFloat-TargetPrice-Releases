@@ -111,7 +111,7 @@ def quote_is_current(quote, now=None):
     if now.tzinfo is None:
         now = now.replace(tzinfo=datetime.timezone(datetime.timedelta(hours=8)))
     age = (now - stamp).total_seconds()
-    if age < -60:
+    if age < 0:
         return False
     # 港股午休和收市竞价仍属于当日有效交易阶段；连续竞价沿用两分钟新鲜度。
     if str(getattr(quote, "source_code", "")).lower().startswith("hk"):
@@ -567,7 +567,7 @@ def fetch_quote_fallback(code):
         "change": change_text if _is_finite_str(change_text) else "",
         "pct": pct_text if _is_finite_str(pct_text) else "",
         "high": _optional_quote_field(fields, 4), "low": _optional_quote_field(fields, 5),
-    }, timestamp=(fields[30] + " " + fields[31]) if len(fields) > 31 else "")
+    }, timestamp=(fields[30] + " " + fields[31]) if len(fields) > 31 else "", source_code=code_out)
 
 def fetch_quote(code):
     """行情拉取：主源（腾讯）→ 异常/网络失败自动切备用源（新浪）。
@@ -786,6 +786,14 @@ def market_status(now=None):
     if hm <= 15 * 60:
         return None
     return "已收盘", FG_DIM
+
+def _is_mainland_index_code(code):
+    """按腾讯真实请求身份识别沪深指数；裸 000001 不推断为上证指数。"""
+    request_code = _tencent_code(code)
+    c = (request_code or "").strip().lower()
+    return ((c.startswith("sh") and c[2:].startswith("000")) or
+            (c.startswith("sz") and c[2:].startswith("399")))
+
 
 def _board_rate(code, name):
     """按代码板块返回涨跌停幅度（百分比）；无法识别或没有涨跌停返回 0（不兜底）。
@@ -1220,11 +1228,15 @@ def _fetch_minute_primary(code):
         candidate: sum(abs(r - candidate) / candidate < 0.05 for r in ratios)
         for candidate in (1.0, 10.0, 100.0)
     }
-    if ratios:
+    if _is_mainland_index_code(code):
+        # 腾讯指数回包的成交量/成交额单位不稳定；指数只保留价格，
+        # 不把累计成交额推导出的错误均价交给图表纵轴。
+        unit_factor = None
+    elif ratios:
         candidate, hits = max(matches.items(), key=lambda item: item[1])
         if hits > len(ratios) / 2:
             unit_factor = candidate
-    if unit_factor is None and not unit_samples_invalid:
+    if unit_factor is None and not unit_samples_invalid and not _is_mainland_index_code(code):
         incremental = []
         for previous, current in zip(ordered_samples, ordered_samples[1:]):
             price, volume, amount = current
@@ -1271,17 +1283,20 @@ def _fetch_minute_primary(code):
             price = float(parts[1])
             if not math.isfinite(price) or price <= 0:
                 continue
-            if len(parts) >= 4:
+        except (TypeError, ValueError, OverflowError):
+            continue
+        avg = None
+        if len(parts) >= 4 and not _is_mainland_index_code(code):
+            try:
                 vol = float(parts[2])      # 累计成交量（截至该分钟，非增量，勿累加）
                 amount = float(parts[3])   # 累计成交额（元）
-                avg = ((amount / (vol * unit_factor)) if unit_factor is not None else None) if vol > 0 else price
+                avg = ((amount / (vol * unit_factor))
+                       if unit_factor is not None else None) if vol > 0 else price
                 if avg is not None and (not math.isfinite(avg) or avg <= 0):
                     avg = price
-            else:
-                avg = None
-            points.append((parts[0], price, avg))
-        except Exception:
-            continue
+            except (TypeError, ValueError, OverflowError):
+                continue
+        points.append((parts[0], price, avg))
     return _ordered_minute_points(points)
 
 def eastmoney_search_bj(keyword, count=8):

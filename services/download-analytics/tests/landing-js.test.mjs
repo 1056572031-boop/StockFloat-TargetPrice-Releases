@@ -31,7 +31,8 @@ function makeEl(attrs = {}) {
 }
 
 function harness({ hash = "", withAlt = true, withCta = true, withVideo = false, withScene = false, lazies = 0, observer = true,
-  reduced = false, playRejects = false, connection = null, readyState = "loading", dpr = 1, width = 1040, withScene2 = false, width2 = 1040, withScene1 = false } = {}) {
+  reduced = false, playRejects = false, connection = null, readyState = "loading", dpr = 1, width = 1040, withScene2 = false, width2 = 1040, withScene1 = false,
+  userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", platform = "MacIntel", maxTouchPoints = 0 } = {}) {
   const listeners = { window: {}, cta: [], go: [], motion: [] };
   const makeVideo = (attrs = {}) => Object.assign(makeEl(attrs), {
     plays: 0, pauses: 0,
@@ -97,22 +98,34 @@ function harness({ hash = "", withAlt = true, withCta = true, withVideo = false,
   const timers = [];
   const imgs = [];
   const page = { classList: makeClassList() };
+  const body = { classList: makeClassList() };
   const summary = { focused: null, focus(options) { this.focused = options || true; } };
+  const close = { focusCalls: 0, addEventListener: (type, fn) => { listeners.close ||= []; listeners.close.push([type, fn]); }, focus() { this.focused = true; this.focusCalls += 1; document.activeElement = this; } };
+  const scrim = { addEventListener: (type, fn) => { listeners.scrim ||= []; listeners.scrim.push([type, fn]); } };
+  const dialog = { hidden: true, map: new Map([["role", "dialog"]]), classList: makeClassList(), querySelector: selector => selector === "[data-device-dialog-dismiss]" ? scrim : close,
+    querySelectorAll: () => [close], addEventListener: (type, fn) => { listeners.dialog ||= []; listeners.dialog.push([type, fn]); } };
   const alt = { open: false, scrolled: null, querySelector: () => summary, scrollIntoView(o) { this.scrolled = o; } };
   const cta = {
     dataset: {},
     hasAttribute: name => name === "data-dl",
     addEventListener: (type, fn) => listeners.cta.push([type, fn]),
+    focus() { this.focused = true; },
   };
+  const zipLink = makeEl({ href: "/downloads/Skyrocket.zip", "data-download-gate": "" });
+  const shaLink = makeEl({ href: "/downloads/Skyrocket.zip.sha256" });
   const go = { addEventListener: (type, fn) => listeners.go.push([type, fn]) };
-  const registry = { page, cta: withCta ? cta : null, alt: withAlt ? alt : null, goalt: go, mv: withVideo ? video : null,
+  const registry = { page, body, "device-dialog": dialog, "device-dialog-close": close, "device-dialog-scrim": scrim, cta: withCta ? cta : null, alt: withAlt ? alt : null, goalt: go, mv: withVideo ? video : null,
     s4: withScene ? fig : null, sv: withScene ? scene : null, ss: withScene ? still : null,
     s1: withScene1 ? fig : null, sv1: withScene1 ? scene : null, ss1: withScene1 ? still : null,
     s2: withScene2 ? fig2 : null, sv2: withScene2 ? scene2 : null, ss2: withScene2 ? still2 : null };
+  const gateLinks = withCta ? [cta, zipLink] : [zipLink];
   const document = {
     readyState,
+    body,
+    activeElement: null,
     getElementById: id => registry[id] || null,
-    querySelectorAll: selector => (selector === "img[data-src]" ? lazy : imgs),
+    querySelector: selector => selector === "[data-device-dialog-dismiss]" ? scrim : null,
+    querySelectorAll: selector => (selector === "img[data-src]" ? lazy : selector === "a[data-download-gate]" ? gateLinks : imgs),
   };
   const frames = [];
   const window = {
@@ -124,13 +137,15 @@ function harness({ hash = "", withAlt = true, withCta = true, withVideo = false,
   // 默认不提供 matchMedia：老浏览器和旧用例都要能跑；要测动效偏好时才挂上。
   if (withVideo || withScene || withScene2 || withScene1) window.matchMedia = () => motion;
   if (observer) window.IntersectionObserver = FakeObserver;
-  const context = { document, window, location: { hash } };
+  const context = { document, window, navigator: { userAgent, platform, maxTouchPoints }, location: { hash } };
   if (connectionState) context.navigator = { connection: connectionState };
   vm.createContext(context);
   vm.runInContext(source, context);
-  const click = () => {
+  const click = (element = cta) => {
+    close.focusCalls = 0;
     const event = { defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
-    for (const [type, fn] of listeners.cta) if (type === "click") fn(event);
+    const handlers = element === cta ? listeners.cta : (element.handlers.click || []).map(fn => ["click", fn]);
+    for (const [type, fn] of handlers) if (type === "click") fn(event);
     return event;
   };
   const changeMotion = matches => {
@@ -138,6 +153,11 @@ function harness({ hash = "", withAlt = true, withCta = true, withVideo = false,
     for (const [type, fn] of listeners.motion) if (type === "change") fn();
   };
   const emit = (type, event = {}) => { for (const fn of listeners.window[type] || []) fn(event); };
+  const keydown = (key, { shiftKey = false } = {}) => {
+    const event = { key, shiftKey, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+    for (const [type, fn] of listeners.dialog || []) if (type === "keydown") fn(event);
+    return event;
+  };
   const load = () => emit("load");
   // 程序滚动（刷新后恢复位置、点锚点自动滚）只会触发 scroll；访客真的动过页面才会有可信 wheel、touchmove、keydown、pointerdown。
   const scroll = () => emit("scroll");
@@ -152,7 +172,7 @@ function harness({ hash = "", withAlt = true, withCta = true, withVideo = false,
   // 首屏视频的开始：页面加载完成、没有在途的图、等两帧。
   const startHero = () => { load(); flush(); };
   const fallback = () => { const t = timers.find(item => item.ms === 6000); if (t) t.fn(); };
-  return { page, cta, alt, summary, go, listeners, timers, imgs, click, context, video, scene, still, fig, scene2, still2, fig2, sources2, lazy, sources, motion, connection: connectionState, connectionListeners, observers, all, find, fire, changeMotion, changeConnection, load, scroll, intent, flush, startHero, fallback };
+  return { page, body, dialog, close, scrim, cta, zipLink, shaLink, alt, summary, go, listeners, timers, imgs, click, keydown, context, video, scene, still, fig, scene2, still2, fig2, sources2, lazy, sources, motion, connection: connectionState, connectionListeners, observers, all, find, fire, changeMotion, changeConnection, load, scroll, intent, flush, startHero, fallback };
 }
 
 test("the first scene loads only near view, plays on screen and respects reduced motion", () => {
@@ -178,12 +198,93 @@ test("reduced motion unloads a warmed scene and stops its pending download", () 
   assert.equal(h.scene.getAttribute("preload"), "none");
 });
 
+test("non-Mac installer clicks are blocked before busy state and open the device dialog", () => {
+  const h = harness({ userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", platform: "Win32" });
+  const event = h.click();
+  assert.equal(event.defaultPrevented, true);
+  assert.equal(h.page.classList.contains("started"), false);
+  assert.equal(h.cta.dataset.busy, undefined);
+  assert.equal(h.dialog.hidden, false);
+  assert.equal(h.body.classList.contains("device-dialog-open"), true);
+});
+
+test("non-Mac clicks on the standalone ZIP gate are blocked before busy state and open the device dialog", () => {
+  const h = harness({ userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", platform: "Win32" });
+  const event = h.click(h.zipLink);
+  assert.equal(event.defaultPrevented, true);
+  assert.equal(h.page.classList.contains("started"), false);
+  assert.equal(h.cta.dataset.busy, undefined);
+  assert.equal(h.dialog.hidden, false);
+});
+
+test("non-Mac clicks on an unmarked SHA link are not blocked by the device gate", () => {
+  const h = harness({ userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", platform: "Win32" });
+  assert.equal(h.click(h.shaLink).defaultPrevented, false);
+});
+
+test("Mac clicks on the standalone ZIP gate allow default navigation without opening the dialog", () => {
+  const h = harness();
+  const event = h.click(h.zipLink);
+  assert.equal(event.defaultPrevented, false);
+  assert.equal(h.dialog.hidden, true);
+});
+test("iPad desktop user agents are refused and a real Mac desktop is allowed", () => {
+  const ipad = harness({ userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", platform: "MacIntel", maxTouchPoints: 5 });
+  assert.equal(ipad.click().defaultPrevented, true);
+  const mac = harness();
+  assert.equal(mac.click().defaultPrevented, false);
+  assert.equal(mac.page.classList.contains("started"), true);
+});
+
+test("device dialog keyboard events close it and cycle its one close button focus", () => {
+  const h = harness({ userAgent: "Linux" });
+  h.click();
+  assert.equal(h.close.focused, true, "打开后焦点应进入唯一关闭按钮");
+  assert.equal(h.close.focusCalls, 1, "打开 dialog 必须真实调用一次关闭按钮 focus()");
+  assert.equal(h.context.document.activeElement, h.close, "打开 dialog 后 activeElement 必须是关闭按钮");
+
+  const openedFocusCalls = h.close.focusCalls;
+  const tab = h.keydown("Tab");
+  assert.equal(tab.defaultPrevented, true, "唯一按钮按 Tab 必须拦截默认离开 dialog 的行为");
+  assert.ok(h.close.focusCalls > openedFocusCalls, "Tab 循环必须再次调用关闭按钮 focus()");
+  assert.equal(h.context.document.activeElement, h.close, "Tab 循环后 activeElement 必须是关闭按钮");
+
+  const tabFocusCalls = h.close.focusCalls;
+  const shiftTab = h.keydown("Tab", { shiftKey: true });
+  assert.equal(shiftTab.defaultPrevented, true, "Shift+Tab 也必须拦截默认行为");
+  assert.ok(h.close.focusCalls > tabFocusCalls, "Shift+Tab 循环必须再次调用关闭按钮 focus()");
+  assert.equal(h.context.document.activeElement, h.close, "Shift+Tab 循环后 activeElement 必须是关闭按钮");
+
+  const escape = h.keydown("Escape");
+  assert.equal(escape.defaultPrevented, true, "Escape 通过 dialog listener 关闭时应阻止默认行为");
+  assert.equal(h.dialog.hidden, true);
+});
+test("device dialog closes by button, scrim, Escape, restores CTA focus, and cleans bfcache state", () => {
+  const h = harness({ userAgent: "Linux" });
+  h.click();
+  assert.equal(h.dialog.hidden, false);
+  for (const [type, fn] of h.listeners.close || []) if (type === "click") fn({});
+  assert.equal(h.dialog.hidden, true);
+  assert.equal(h.body.classList.contains("device-dialog-open"), false);
+  assert.equal(h.cta.focused, true);
+  h.click();
+  for (const [type, fn] of h.listeners.scrim || []) if (type === "click") fn({});
+  assert.equal(h.dialog.hidden, true);
+  h.click();
+  h.keydown("Escape");
+  assert.equal(h.dialog.hidden, true);
+  for (const fn of h.listeners.window.pageshow || []) fn({ persisted: true });
+  assert.equal(h.body.classList.contains("device-dialog-open"), false);
+  assert.equal(h.dialog.hidden, true);
+});
+
 test("clicking the download link marks the page as started and does not cancel the download", () => {
   const h = harness();
   const event = h.click();
   assert.equal(h.page.classList.contains("started"), true);
   assert.equal(event.defaultPrevented, false, "第一次点击必须让浏览器照常下载");
 });
+
 
 test("a second click inside the guard window is swallowed so one intent starts one download", () => {
   const h = harness();

@@ -3,11 +3,9 @@
 import copy
 import contextlib
 import hashlib
-import importlib.util
 import io
 import json
 import plistlib
-import runpy
 import shutil
 import sys
 import tempfile
@@ -104,15 +102,13 @@ class PostReleaseRecordTests(SFCase):
         with self.assertRaisesRegex(ValueError, "不覆盖现有发布后记录"):
             self.run_record("stable")
 
-    def test_a_missing_identity_module_fails_loudly_when_the_tool_is_loaded(self):
-        real = importlib.util.spec_from_file_location
+    def test_quality_evidence_uses_canonical_release_identity_module(self):
+        """工具链身份模块只能以 tools.release_identity 这一名字加载。"""
+        import tools.release_identity as canonical
 
-        def no_spec_for_identity(name, *args, **kwargs):
-            return None if name == "release_identity" else real(name, *args, **kwargs)
-
-        with mock.patch.object(importlib.util, "spec_from_file_location", side_effect=no_spec_for_identity), \
-                self.assertRaisesRegex(ImportError, "release_identity"):
-            runpy.run_path(evidence.__file__, run_name="quality_evidence_probe")
+        self.assertIs(evidence.release_identity, canonical)
+        self.assertIs(sys.modules["tools.release_identity"], canonical)
+        self.assertNotIn("release_identity", sys.modules)
 
     def test_unsafe_label_is_refused_before_anything_is_written(self):
         for label in ("../x", "Stable", "a/b", "", "x" * 40):

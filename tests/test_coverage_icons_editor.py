@@ -34,6 +34,17 @@ except ImportError:           # pragma: no cover - 包模式导入
     from tests._base import SFCase, wait_for
 
 
+class MenuIconFailureResultTests(SFCase):
+    def test_image_conversion_failure_omits_icon_and_keeps_failure_anchor(self):
+        failures = []
+        with mock.patch.object(sf_icons, "menu_images", return_value={"sample": object()}), \
+                mock.patch.object(sf_icons, "log_swallow", side_effect=lambda key, exc: failures.append((key, exc))):
+            icon = sf_icons.menu_icon("sample")
+        self.assertIsNone(icon)
+        self.assertEqual([key for key, _ in failures], ["sf_icons.menu_icon"])
+        self.assertIsInstance(failures[0][1], TypeError)
+
+
 APP_ICON_PX = 512      # Dock 用的应用图标边长；新用例引用它，不写裸 512（AGENTS §6 第 6 条）
 
 # 2026-10-23 用户要求图标带色块底（浅色外观浅灰、深色外观深色）。实测：色块占画布 80.5%，

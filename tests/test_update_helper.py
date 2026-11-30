@@ -22,6 +22,7 @@ import hashlib
 import os
 import pathlib
 import plistlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -98,6 +99,42 @@ class TestHelperFixturePid(SFCase):
         fixed_pid = '"--pid", "' + "2147483646" + '"'
         self.assertNotIn(fixed_pid, source,
                          "测试不得依赖可能被系统复用的固定 PID")
+
+
+    def test_helper_fixture_cleanup_is_not_global_sleep_kill(self):
+        source = pathlib.Path(__file__).read_text(encoding="utf-8")
+        forbidden = 'pkill", "-f", "/bin/' + "sleep 90"
+        self.assertNotIn(forbidden, source,
+                         "清理测试替身不得全机误杀同命令的其他进程")
+
+    def test_helper_fixture_keeps_helper_output_for_failure_diagnostics(self):
+        source = pathlib.Path(__file__).read_text(encoding="utf-8")
+        forbidden = "stdout=subprocess." + "DEVNULL, stderr=subprocess.DEVNULL"
+        self.assertNotIn(forbidden,
+                         source,
+                         "助手失败时必须保留独立日志，不能把诊断输出丢进 DEVNULL")
+
+    def test_helper_fixture_records_and_kills_only_its_stub_pid(self):
+        source = pathlib.Path(__file__).read_text(encoding="utf-8")
+        self.assertIn("stub_pid", source)
+        self.assertIn("/bin/kill", source)
+        forbidden = 'pkill", "-f", "/bin/' + "sleep 90"
+        self.assertNotIn(forbidden, source)
+
+    def test_helper_fixture_escapes_pgrep_path_as_a_literal(self):
+        source = pathlib.Path(__file__).read_text(encoding="utf-8")
+        start = source.rindex("class _PositiveRouteSupport:\n")
+        helper = source[start:].split("class TestHelperPositiveRoute", 1)[0]
+        self.assertIn("re.escape", helper)
+        self.assertIn("pattern", helper)
+        self.assertIn("pgrep", helper)
+
+    def test_helper_fixture_rejects_non_positive_pid_values(self):
+        source = pathlib.Path(__file__).read_text(encoding="utf-8")
+        start = source.rindex("class _PositiveRouteSupport:\n")
+        helper = source[start:].split("class TestHelperPositiveRoute", 1)[0]
+        self.assertIn("value <= 0", helper)
+        self.assertIn("ValueError", helper)
 
 
 class _HelperCase(SFCase):
@@ -489,18 +526,67 @@ class _PositiveRouteSupport:
             '<key>CFBundlePackageType</key><string>APPL</string>'
             '<key>LSUIElement</key><true/>'
             '</dict></plist>\n' % (BUNDLE_ID, version), encoding="utf-8")
-        # 不 exec：让 argv 一直是 <包路径>/Contents/MacOS/Skyrocket，pgrep -f 才认得
         script = "#!/bin/sh\n"
+        script += "stub_pid=\"$$\"\n"
+        script += "printf '%%s' \"$stub_pid\" > '%s'\n" % (app / "Contents" / "MacOS" / ".stub-pid")
+        script += "trap '/bin/kill -TERM \"$child_pid\" 2>/dev/null || true' EXIT\n"
+        script += "trap '/bin/kill -TERM \"$child_pid\" 2>/dev/null || true; exit 143' TERM INT\n"
         if ack is not None:
             # 替身扮演「新版程序自己确认了首帧与启动健康采样」：按产品同一形状写 ack。
             ack_path, ack_body = ack
             script += "printf '%%s' '%s' > '%s'\n" % (ack_body, ack_path)
-        script += "/bin/sleep 90\n"
+        script += "/bin/sleep 90 &\nchild_pid=\"$!\"\n"
+        script += "printf '%%s' \"$child_pid\" > '%s'\n" % (app / "Contents" / "MacOS" / ".stub-child-pid")
+        script += "wait \"$child_pid\"\n"
         (app / "Contents" / "MacOS" / "Skyrocket").write_text(script, encoding="utf-8")
         os.chmod(app / "Contents" / "MacOS" / "Skyrocket", 0o755)
         sign = subprocess.run(["/usr/bin/codesign", "-s", "-", "--force", "--deep", str(app)],
                               capture_output=True, text=True)
         return app, sign
+
+
+    def _stop_stubbed_app(self, app):
+        """Terminate only processes whose command line contains this app path."""
+        executable = str(app / "Contents" / "MacOS" / "Skyrocket")
+        pattern = re.escape(executable)
+        observed = subprocess.run(["/usr/bin/pgrep", "-f", pattern],
+                                  capture_output=True, text=True).stdout.split()
+        pids = {int(value) for value in observed if value.isdigit()}
+        pid_file = app / "Contents" / "MacOS" / ".stub-pid"
+        child_file = app / "Contents" / "MacOS" / ".stub-child-pid"
+        for path in (pid_file, child_file):
+            try:
+                value = int(path.read_text(encoding="ascii"))
+                if value <= 0:
+                    continue
+            except (OSError, ValueError):
+                continue
+            pids.add(value)
+        if pids:
+            subprocess.run(["/bin/kill", "-TERM", *map(str, sorted(pids))],
+                           capture_output=True)
+        gone = self.wait_until_false(
+            lambda: bool(subprocess.run(["/usr/bin/pgrep", "-f", pattern],
+                                        capture_output=True, text=True).stdout.strip()),
+            timeout=2.0,
+        )
+        if not gone:
+            remaining = subprocess.run(["/usr/bin/pgrep", "-f", pattern],
+                                       capture_output=True, text=True).stdout.split()
+            remaining = [value for value in remaining if value.isdigit()]
+            if remaining:
+                subprocess.run(["/bin/kill", "-KILL", *remaining], capture_output=True)
+            gone = self.wait_until_false(
+                lambda: bool(subprocess.run(["/usr/bin/pgrep", "-f", pattern],
+                                            capture_output=True, text=True).stdout.strip()),
+                timeout=2.0,
+            )
+        self.assertTrue(gone, "替身进程未在限定时间内退出：%s" % executable)
+        for path in (pid_file, child_file):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
 
 
 class TestHelperPositiveRoute(_PositiveRouteSupport, _HelperCase):
@@ -522,8 +608,7 @@ class TestHelperPositiveRoute(_PositiveRouteSupport, _HelperCase):
             if alive:
                 break
             time.sleep(0.2)
-        subprocess.run(["/usr/bin/pkill", "-f", str(probe / "Contents" / "MacOS" / "Skyrocket")],
-                       capture_output=True)
+        self._stop_stubbed_app(probe)
         if opener.returncode != 0 or not alive:
             self.skipTest("这台机器没有可用的 LaunchServices（open/pgrep 起不了替身）："
                           "正向路线不判，rc=%s" % opener.returncode)
@@ -544,18 +629,22 @@ class TestHelperPositiveRoute(_PositiveRouteSupport, _HelperCase):
         target = self.applications / APP_NAME
         result = self.work / "result.json"          # 故意放在安装目录之外：与生产一致
         env = dict(os.environ, TMPDIR=str(self.tmp))
-        proc = subprocess.run(["/bin/sh", str(HELPER), "--pid", _dead_pid(),
-                               "--archive", str(archive), "--sha256", sha,
-                               "--version", "9.9.9", "--target", str(target),
-                               "--result", str(result)],
-                              capture_output=True, text=True, env=env, timeout=180)
-        self.addCleanup(subprocess.run, ["/usr/bin/pkill", "-f",
-                                         str(target / "Contents" / "MacOS" / "Skyrocket")],
-                        capture_output=True)
-        payload = json.loads(result.read_text(encoding="utf-8")) if result.is_file() else {}
+        output_log = self.work / "helper-output.log"
+        self.addCleanup(self._stop_stubbed_app, target)
+        with output_log.open("w+", encoding="utf-8") as stream:
+            proc = subprocess.run(["/bin/sh", str(HELPER), "--pid", _dead_pid(),
+                                   "--archive", str(archive), "--sha256", sha,
+                                   "--version", "9.9.9", "--target", str(target),
+                                   "--result", str(result)],
+                                  stdout=stream, stderr=subprocess.STDOUT,
+                                  text=True, env=env, timeout=180)
+            stream.flush()
+            output = output_log.read_text(encoding="utf-8", errors="replace")
+        if proc.returncode != 0 or not result.is_file():
+            self.fail("助手失败（rc=%s），输出日志：%s" % (proc.returncode, output[-1000:]))
+        payload = json.loads(result.read_text(encoding="utf-8"))
         self.assertEqual(payload.get("status"), "installed",
-                         "正向路线没走到底（rc=%s）：%s / %s" % (
-                             proc.returncode, payload, (proc.stderr or "")[-200:]))
+                         "正向路线没走到底（rc=%s）：%s" % (proc.returncode, payload))
 
         left = sorted(p.name for p in self.applications.glob(".Skyrocket.app.rollback-*"))
         self.assertEqual(len(left), 1,
@@ -868,14 +957,16 @@ class TestHandoffAcknowledgement(_PositiveRouteSupport, _HelperCase):
         env = dict(os.environ, TMPDIR=str(self.tmp))
         if ticks is not None:
             env["SF_HANDOFF_ACK_TICKS"] = str(ticks)
-        proc = subprocess.run(argv, capture_output=True, text=True, env=env, timeout=180,
-                              errors="replace")
-        self.addCleanup(subprocess.run, ["/usr/bin/pkill", "-f",
-                                         str(probe / "Contents" / "MacOS" / "Skyrocket")],
-                        capture_output=True)
-        self.addCleanup(subprocess.run, ["/usr/bin/pkill", "-f",
-                                         str(target / "Contents" / "MacOS" / "Skyrocket")],
-                        capture_output=True)
+        output_log = self.work / ("helper-output-%s.log" % tag)
+        self.addCleanup(self._stop_stubbed_app, target)
+        self.addCleanup(self._stop_stubbed_app, probe)
+        with output_log.open("w+", encoding="utf-8") as stream:
+            proc = subprocess.run(argv, stdout=stream, stderr=subprocess.STDOUT,
+                                  text=True, env=env, timeout=180)
+            stream.flush()
+            output = output_log.read_text(encoding="utf-8", errors="replace")
+        if proc.returncode != 0 and not result.is_file():
+            raise AssertionError("助手失败（rc=%s），输出日志：%s" % (proc.returncode, output[-1000:]))
         payload = json.loads(result.read_text(encoding="utf-8")) if result.is_file() else {}
         return payload, proc, new_plist
 

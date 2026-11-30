@@ -37,8 +37,8 @@
 这三条的共同点是**运行时不会崩**（异常被兜住），只有静态层能拦住。
 
 诚实的边界（别把这层当成万能）：
-    · mypy 只跑产品根模块，不跑 tests/、tools/（噪音/收益不划算），那两处由
-      ruff 的 A 级规则覆盖；
+    · mypy 扫描产品根模块、tools/ 和 services/**/*.py，不扫描 tests/；backups/、build/、dist/、node_modules/
+      和 .venv/、.qoder/ 等明确排除目录也不在这次 mypy 调用中。tests/ 由 ruff 的 A 级规则覆盖；
     · B 级基线内的存量债务本层**不管**，它只保证不再变多；
     · 检查器没装/跑挂了 = 闸门直接失败，绝不"跳过算通过"（本仓为"一个永不失败
       的检查"吃过太多次亏，见 tools/verify_dmg_pyz.py 的同款教训）。
@@ -77,7 +77,7 @@ RUFF_HARD = "F821,F811,F601,F632,F702,B009,B010,E9"
 #   F841 赋值未用：同上，偶有"仅为副作用求值"的写法。
 RUFF_RATCHET = "F401,F841"
 RUFF_EXCLUDE = ("backups", "build", "dist", ".venv", "node_modules", "__pycache__",
-                ".private_tools", ".mypy_cache", ".ruff_cache")
+                ".private_tools", ".qoder", ".mypy_cache", ".ruff_cache")
 
 # 交给 mypy 计账的错误码（B 级）。
 # ⚠ 这里是**排除名单**而不是白名单（复核 F3 改的）：白名单会把没列进去的错误族
@@ -136,15 +136,10 @@ def static_tool_files() -> list[pathlib.Path]:
 
 
 def mypy_files() -> list[pathlib.Path]:
-    """交给 mypy 计账的文件：产品根模块 + tools/。
+    """返回 mypy 调用的精确输入：产品根模块、tools/*.py、services/**/*.py。
 
-    **不含 tests/（实测决定，v1.4.33）**：tests/ 下 617 条里约 352 条是
-    `attr-defined`，来源是测试替身（`class _Fake(...)` 挂类属性、mock 出来的
-    窗口对象），静态看永远"缺属性"，运行时全都成立 —— 把它记进基线等于给
-    类型层灌一倍的纯噪音，反而盖住 tools/ 的真信号。
-    为什么 tools/ 值得进来：历史上"核验器说假话""探针把累计值当单场景"
-    全都出在 tools/，而它此前只被 ruff 的 A 级规则扫到（未定义名），
-    属性拼错、None 解引用这类根本没进过视野。
+    tests/ 不在该调用中；backups/、build/、dist/、node_modules/、.venv/
+    等目录也明确排除在 mypy 输入之外。
     """
     return (product_files() + sorted(p for p in (ROOT / "tools").glob("*.py")
                                     if p.name not in PRODUCT_SKIP) + static_tool_files())
@@ -214,7 +209,7 @@ def run_mypy() -> tuple[collections.Counter, str]:
                            % (rep.returncode, (rep.stdout + rep.stderr)[-800:]))
     cp = _run([sys.executable, "-m", "mypy", "--no-error-summary",
                "--check-untyped-defs", "--ignore-missing-imports",
-               "--follow-imports=silent",
+               "--follow-imports=silent", "--explicit-package-bases",
                "--exclude", r"^(backups|build|dist|node_modules|\.venv)/"]
               + [str(p.relative_to(ROOT)) for p in mypy_files()])
     if cp.returncode not in (0, 1):
@@ -368,7 +363,7 @@ def self_test(verbose: bool = False) -> int:
             found.add("ruff:" + key.split(":", 1)[1])
         cp = subprocess.run([sys.executable, "-m", "mypy", "--no-error-summary",
                              "--check-untyped-defs", "--ignore-missing-imports",
-                             "--follow-imports=silent"]
+                             "--follow-imports=silent", "--explicit-package-bases"]
                             # 必须逐个列文件名：subprocess 不过 shell，传 "*.py"
                             # 会被当成一个名叫 *.py 的目标，mypy 直接报缺目标，
                             # 于是自检"抓不到"—— 这类"检查器空转"正是本仓反复吃亏的地方。

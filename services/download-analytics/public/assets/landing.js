@@ -3,8 +3,44 @@
   var page = document.getElementById("page");
   var cta = document.getElementById("cta");
   var alt = document.getElementById("alt");
+  var dialog = document.getElementById("device-dialog");
+  var dialogClose = document.getElementById("device-dialog-close");
+  var dialogScrim = dialog && dialog.querySelector("[data-device-dialog-dismiss]");
+  var lastDeviceFocus = null;
+  var isMacDesktop = function () {
+    var nav = typeof navigator === "undefined" ? {} : navigator;
+    var ua = nav.userAgent || "";
+    var ipadDesktop = nav.platform === "MacIntel" && (nav.maxTouchPoints || 0) > 0;
+    return /Macintosh|Mac OS X/i.test(ua) && !/Mobile|iPhone|iPad|iPod|Android|Windows Phone/i.test(ua) && !ipadDesktop;
+  };
+  var closeDeviceDialog = function () {
+    if (!dialog || dialog.hidden) return;
+    dialog.hidden = true;
+    if (document.body) document.body.classList.remove("device-dialog-open");
+    if (lastDeviceFocus && lastDeviceFocus.focus) lastDeviceFocus.focus();
+    lastDeviceFocus = null;
+  };
+  var openDeviceDialog = function () {
+    if (!dialog) return;
+    lastDeviceFocus = document.activeElement || cta;
+    dialog.hidden = false;
+    if (document.body) document.body.classList.add("device-dialog-open");
+    if (dialogClose && dialogClose.focus) dialogClose.focus();
+  };
+  if (dialogClose) dialogClose.addEventListener("click", closeDeviceDialog);
+  if (dialogScrim) dialogScrim.addEventListener("click", closeDeviceDialog);
+  if (dialog) dialog.addEventListener("keydown", function (e) {
+    if (e.key === "Escape") { e.preventDefault(); closeDeviceDialog(); return; }
+    if (e.key !== "Tab") return;
+    var focusables = dialog.querySelectorAll("button, [href], input, select, textarea, [tabindex]:not([tabindex='-1'])");
+    if (!focusables.length) return;
+    var first = focusables[0], last = focusables[focusables.length - 1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  });
   if (cta && page && cta.hasAttribute("data-dl")) {
     cta.addEventListener("click", function (e) {
+      if (!isMacDesktop()) { e.preventDefault(); openDeviceDialog(); return; }
       if (cta.dataset.busy === "1") { e.preventDefault(); return; }
       cta.dataset.busy = "1";
       page.classList.add("started");
@@ -17,6 +53,13 @@
     var summary = alt.querySelector("summary");
     if (summary) summary.focus({ preventScroll: true });
     alt.scrollIntoView({ block: "center" });
+  }
+  var gateLinks = document.querySelectorAll ? document.querySelectorAll("a[data-download-gate]") : [];
+  for (var gateIndex = 0; gateIndex < gateLinks.length; gateIndex += 1) {
+    if (gateLinks[gateIndex] === cta) continue;
+    gateLinks[gateIndex].addEventListener("click", function (e) {
+      if (!isMacDesktop()) { e.preventDefault(); openDeviceDialog(); }
+    });
   }
   var go = document.getElementById("goalt");
   if (go) go.addEventListener("click", function (e) { e.preventDefault(); openAlt(); });
@@ -307,6 +350,7 @@
   // 点下载后用"返回"回到本页时，Safari 的前进后退缓存会连同"已开始下载"一起还原；
   // 页面是从缓存里恢复的（persisted），就把状态清回去，免得没点过也显示已开始。
   window.addEventListener("pageshow", function (e) {
+    if (e.persisted) { closeDeviceDialog(); }
     if (e.persisted && page) page.classList.remove("started");
     if (e.persisted && cta) delete cta.dataset.busy;
   });

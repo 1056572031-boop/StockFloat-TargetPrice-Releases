@@ -35,10 +35,18 @@ import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "tools"))
-import quality_evidence as evidence  # noqa: E402
-import sf_git_identity as git_identity  # noqa: E402
+if __package__:
+    from . import quality_evidence as evidence
+    import sf_git_identity as git_identity
+    from . import release_anchor
+    from . import ota_protocol
+else:
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from tools import quality_evidence as evidence
+    import sf_git_identity as git_identity
+    from tools import release_anchor
+    from tools import ota_protocol
 
 DEFAULT_APP = Path("/Applications/Skyrocket.app")
 # 单步超时可配、写错当场报错（与 publish_update_release 的超时同一口径：上传耗时由上行带宽决定，
@@ -77,7 +85,8 @@ def app_version(root: Path) -> str:
 
 
 def plan(py: str, version: str, branch: str, app: Path,
-         record: Path | None = None) -> list[tuple[str, bool, list[str]]]:
+         record: Path | None = None, *, state_path: Path | None = None,
+         receipt_store: Path | None = None) -> list[tuple[str, bool, list[str]]]:
     """build_release.sh 第 6.0 至 8 步的原顺序；第二项为 True 表示失败即停（脚本里是 exit 1）。
 
     6.0 公开发布排在 6.1 下载入口读回之前：读回要核对 DMG、源码 ZIP、校验清单都已在发行页，
@@ -101,7 +110,8 @@ def plan(py: str, version: str, branch: str, app: Path,
             "/usr/bin/env", "SF_QUALITY_RECORD=" + str(record), py,
             "tools/publish_update_release.py", "--assets", "build/update_assets/V" + version,
             "--public-assets", "build/public_assets/V" + version,
-            "--notes", "release_notes.txt", "--resume"]))
+            "--notes", "release_notes.txt", "--receipt-store", str(receipt_store or Path("build/ota-receipts.json")),
+            "--release-state", str(state_path or Path("build/release-state-v" + version + ".json")), "--resume"]))
     return steps
 
 
@@ -249,7 +259,13 @@ def execute(runner, argv: list[str], cwd: Path, timeout: float) -> tuple[int, st
 
 
 def binding_context(root: Path, state_path: Path, state: dict) -> dict:
-    """Stable release identity, excluding mutable stage and post-release history."""
+    """Bind evidence to the immutable release anchor, candidate and quality inputs."""
+    if isinstance(state.get("anchor_id"), str) and isinstance(state.get("candidate_identity"), dict):
+        identity = resume_identity(root, state_path, state)
+    else:
+        # Legacy states remain readable for historical reports and fixture compatibility;
+        # they are never accepted as a new anchor-bound binding.
+        identity = {"anchor_id": "legacy-runner"}
     observations = state.get("observations")
     if not isinstance(observations, dict):
         raise ValueError("发布状态缺少质量绑定")
@@ -257,13 +273,47 @@ def binding_context(root: Path, state_path: Path, state: dict) -> dict:
     manifest = observations.get("publish_manifest")
     if not isinstance(quality, dict) or not isinstance(manifest, dict) or not isinstance(quality.get("path"), str):
         raise ValueError("发布状态缺少质量绑定")
-    from release_state import reference
+    from tools.release_state import reference
     record = Path(quality["path"])
     if quality != reference(record) or manifest != reference(record.with_suffix(".manifest.json")):
         raise ValueError("质量记录及清单未绑定本轮发布状态或已发生变化")
-    return {"root": str(root.resolve()), "state": str(state_path.resolve()), "version": state["version"],
+    return {**identity, "root": str(root.resolve()), "state": str(state_path.resolve()), "version": state["version"],
             "source": state["source"], "started": publish_started_at(state).isoformat(),
             "quality": quality, "manifest": manifest}
+
+
+def resume_identity(root: Path, state_path: Path, state: dict) -> dict:
+    """Validate a pending active state against frozen anchor/candidate identities.
+
+    The current branch may move after publication work starts.  Recovery may
+    still read the frozen candidate, but it must never substitute current HEAD
+    or regenerated artifacts for that identity.
+    """
+    if state.get("stage") != PENDING_STAGE:
+        raise ValueError("恢复只允许 released_pending_acceptance 状态")
+    anchor_id = state.get("anchor_id")
+    anchor_digest = state.get("anchor_digest")
+    anchor_path_value = state.get("anchor_path")
+    identity = state.get("candidate_identity")
+    if (not isinstance(anchor_id, str) or not isinstance(anchor_digest, str)
+            or not isinstance(anchor_path_value, str) or not isinstance(identity, dict)):
+        raise ValueError("旧发布状态缺少 anchor/candidate，不能进入新的活动恢复会话")
+    anchor_path = Path(anchor_path_value)
+    if not anchor_path.is_absolute():
+        anchor_path = state_path.parent / anchor_path
+    anchor = release_anchor.load_anchor(anchor_path, root=root)
+    if anchor["anchor_id"] != anchor_id or release_anchor.anchor_digest(anchor) != anchor_digest:
+        raise ValueError("发布状态与冻结 anchor 身份不一致")
+    candidate = release_anchor.validate_frozen_candidate(root, state)
+    candidate_digest = identity.get("candidate_digest")
+    if candidate_digest != release_anchor.candidate_digest(candidate):
+        raise ValueError("发布状态与冻结 candidate 身份不一致")
+    frozen_commit = state.get("source", {}).get("head") if isinstance(state.get("source"), dict) else None
+    if not isinstance(frozen_commit, str) or not frozen_commit:
+        raise ValueError("发布状态缺少冻结 commit")
+    return {"anchor_id": anchor_id, "anchor_digest": anchor_digest,
+            "candidate_digest": candidate_digest, "source_identity": anchor["source_identity"],
+            "candidate_generation": candidate["candidate_generation"], "frozen_commit": frozen_commit}
 
 
 def binding_data(directory: Path, name: str, argv: list[str], context: dict) -> dict:
@@ -272,6 +322,24 @@ def binding_data(directory: Path, name: str, argv: list[str], context: dict) -> 
         paths.append(directory / AHEAD_FILE)
     return {"context": context, "name": name, "argv": argv,
             "files": {path.name: sha256_of(path) if path.is_file() else None for path in paths}}
+
+
+def validate_ota_resume_binding(root: Path, state: dict, directory: Path,
+                                *, receipt_store: Path | None = None) -> ota_protocol.OtaReceiptStore:
+    """Validate local OTA receipt identity before invoking the legacy publisher."""
+    candidate = release_anchor.validate_frozen_candidate(root, state)
+    identity = state.get("candidate_identity")
+    if not isinstance(identity, dict) or not isinstance(identity.get("candidate_digest"), str):
+        raise ValueError("OTA 恢复缺少冻结 candidate identity")
+    store = ota_protocol.OtaReceiptStore(
+        receipt_store if receipt_store is not None else directory / "ota-receipts.json",
+        {"id": state["anchor_id"], "digest": state["anchor_digest"]},
+        identity["candidate_digest"],
+    )
+    if store.value.get("inflight") is not None:
+        raise ValueError("OTA receipt 有 inflight 步骤，未知状态 fail-closed")
+    return store
+
 
 
 def binding_matches(directory: Path, name: str, argv: list[str], context: dict) -> bool:
@@ -285,17 +353,94 @@ def binding_matches(directory: Path, name: str, argv: list[str], context: dict) 
         return False
 
 
+def _inflight_path(directory: Path, name: str) -> Path:
+    return directory / ("rest-%s.inflight" % name)
+
+
+def _assert_no_inflight(directory: Path, name: str) -> None:
+    marker = _inflight_path(directory, name)
+    if not marker.exists():
+        return
+    try:
+        payload = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("步骤 %s 的 inflight 损坏；保留现场并拒绝覆盖" % name) from exc
+    if not isinstance(payload, dict) or payload.get("step") != name:
+        raise ValueError("步骤 %s 的 inflight 身份无效；保留现场并拒绝覆盖" % name)
+    if name == PUBLISH_STEP and not owner_is_alive(payload):
+        raise ValueError("OTA inflight owner 已死亡；必须先做远端 reconciliation，拒绝盲目重写")
+    raise ValueError("步骤 %s 有 inflight 记录（可能仍在执行或已陈旧）；保留现场并拒绝覆盖" % name)
+
+
+def owner_is_alive(payload: dict) -> bool:
+    pid = payload.get("owner_pid", payload.get("pid"))
+    if type(pid) is not int or pid <= 0:
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def reconcile_inflight(directory: Path, name: str, *, remote_reader=None) -> str:
+    marker = _inflight_path(directory, name)
+    payload = json.loads(marker.read_text(encoding="utf-8"))
+    if owner_is_alive(payload):
+        raise ValueError("inflight owner 仍活跃，拒绝恢复")
+    if remote_reader is None:
+        raise ValueError("unknown: 缺少远端 reconciliation，保留 inflight")
+    status = remote_reader()
+    if status != ota_protocol.RemoteAssetStatus.SAME:
+        raise ValueError("%s: 远端状态不允许补收口，保留 inflight" % status)
+    release_anchor.write_atomic_text(marker, "reconciled\n")
+    marker.unlink()
+    return "finished"
+
+
+def _start_inflight(directory: Path, name: str, binding: dict | None) -> tuple[Path, str]:
+    token = hashlib.sha256(os.urandom(32)).hexdigest()
+    marker = _inflight_path(directory, name)
+    payload = {"anchor_id": (binding or {}).get("anchor_id"), "owner_token": token,
+               "pid": os.getpid(), "started_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+               "step": name}
+    if not isinstance(payload["anchor_id"], str):
+        raise ValueError("活动恢复步骤缺少 anchor 身份")
+    release_anchor._create_no_replace(marker, payload)
+    return marker, token
+
+
+def _finish_inflight(marker: Path, token: str) -> None:
+    try:
+        payload = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("步骤 inflight 在收口前已损坏；保留现场") from exc
+    if not isinstance(payload, dict) or payload.get("owner_token") != token:
+        raise ValueError("步骤 inflight 所有者已变化；不删除别人的 inflight")
+    marker.unlink()
+
+
 def run_steps(root: Path, directory: Path, steps, branch: str, *, apply: bool, redo=(),
               runner=run_group, out=print, timeout: float = STEP_TIMEOUT_DEFAULT,
               since: datetime.datetime | None = None, verify_source=None, binding=None) -> int:
+    if binding is not None:
+        binding = {**binding, "anchor_id": binding.get("anchor_id", "legacy-runner")}
     known = [name for name, _, _ in steps]
     unknown = [name for name in redo if name not in known]
     if unknown:
         # 拼错的 --redo 若静默无效，输出全是“跳过”、退出码 0，人会以为已经重做过了。
         raise ValueError("--redo 点名了计划里没有的步骤：%s；可选：%s" % ("、".join(unknown), "、".join(known)))
     for name, hard, argv in steps:
-        if (step_rc(directory, name) == 0 and name not in redo
-                and not (directory / ("rest-%s.inflight" % name)).exists()
+        marker = _inflight_path(directory, name)
+        if marker.exists():
+            _assert_no_inflight(directory, name)
+        existing_binding = directory / ("rest-%s.binding.json" % name)
+        if (binding is not None and existing_binding.is_file()
+                and not binding_matches(directory, name, argv, binding)):
+            out("重跑 %s：已有证据缺少有效的本轮绑定" % name)
+        elif (step_rc(directory, name) == 0 and name not in redo
                 and step_evidence_fresh(directory, name, since)
                 and (binding is None or binding_matches(directory, name, argv, binding))):
             out("跳过 %s：上次已成功（退出码 0）" % name)
@@ -308,27 +453,26 @@ def run_steps(root: Path, directory: Path, steps, branch: str, *, apply: bool, r
         if verify_source is not None:
             verify_source()
         directory.mkdir(parents=True, exist_ok=True)       # 预演不创建任何文件或目录
-        # 先作废旧退出码再执行：重做途中被打断时，旧的 0 不能继续替这一步作证。
-        marker = directory / ("rest-%s.inflight" % name)
-        marker.write_text("执行中；只有记录退出码后才解除\n", encoding="utf-8")
-        (directory / ("rest-%s.rc" % name)).unlink(missing_ok=True)
-        (directory / ("rest-%s.binding.json" % name)).unlink(missing_ok=True)
+        # Invalidate prior success evidence before executing a redo.  The
+        # non-numeric rc is intentionally not a success record and is written
+        # atomically so an interruption cannot resurrect the old zero.
+        release_anchor.write_atomic_text(directory / ("rest-%s.rc" % name), "incomplete\n")
         if name == "7-push":
-            (directory / AHEAD_FILE).unlink(missing_ok=True)
+            release_anchor.write_atomic_text(directory / AHEAD_FILE, "incomplete\n")
+        marker, owner_token = _start_inflight(directory, name, binding or {"anchor_id": "legacy-runner"})
         rc, text = execute(runner, argv, root, timeout_for_step(name, timeout))
-        (directory / ("rest-%s.log" % name)).write_text(text, encoding="utf-8")
-        (directory / ("rest-%s.rc" % name)).write_text("%d\n" % rc, encoding="utf-8")
+        release_anchor.write_atomic_text(directory / ("rest-%s.log" % name), text)
+        release_anchor.write_atomic_text(directory / ("rest-%s.rc" % name), "%d\n" % rc)
         out("   退出码 %d" % rc)
         if name == "7-push":
             ahead_rc, ahead = execute(runner, ["git", "rev-list", "--count", "origin/%s..HEAD" % branch], root, timeout)
-            (directory / AHEAD_FILE).write_text(ahead if ahead_rc == 0 else "", encoding="utf-8")
+            release_anchor.write_atomic_text(directory / AHEAD_FILE, ahead if ahead_rc == 0 else "")
         if binding is not None:
             if verify_source is not None:
                 verify_source()
-            (directory / ("rest-%s.binding.json" % name)).write_text(
-                json.dumps(binding_data(directory, name, argv, binding), ensure_ascii=False, sort_keys=True),
-                encoding="utf-8")
-        marker.unlink()
+            release_anchor.write_atomic(
+                directory / ("rest-%s.binding.json" % name), binding_data(directory, name, argv, binding))
+        _finish_inflight(marker, owner_token)
         if rc != 0 and hard:
             out("!! %s 失败，按脚本口径停在这里；修好原因后再运行本命令，已成功的步骤会被跳过" % name)
             return rc
@@ -466,8 +610,8 @@ def verify_index(root: Path) -> None:
 
 
 def verify_snapshot(root: Path, state: dict) -> None:
-    from release_state import source_snapshot
-    from release_sequence import source_identity
+    from tools.release_state import source_snapshot
+    from tools.release_sequence import source_identity
 
     saved = state.get("source")
     verify_index(root)
@@ -524,11 +668,15 @@ def load_state(state_path: Path, root: Path, stages, *, require_snapshot: bool =
         raise ValueError("状态文件是 v%s，--root 这棵树是 v%s：不是同一次发布，拒绝继续" % (state.get("version"), version))
     expected = (state.get("source") or {}).get("head")
     actual = git_output(root, "rev-parse", "HEAD")
-    if expected != actual:
+    active_pending = state.get("stage") == PENDING_STAGE and isinstance(state.get("anchor_id"), str)
+    if expected != actual and not active_pending:
         raise ValueError("状态文件记的提交是 %s，--root 这棵树的 HEAD 是 %s：不是同一次发布，拒绝继续"
                          % (expected, actual))
     if require_snapshot:
-        verify_snapshot(root, state)
+        if expected == actual:
+            verify_snapshot(root, state)
+        elif active_pending:
+            resume_identity(root, state_path, state)
     return state
 
 
@@ -562,6 +710,8 @@ def main(argv=None) -> int:
         item.add_argument("--state", type=Path, required=True)
         item.add_argument("--evidence", type=Path, required=True)
         item.add_argument("--app", type=Path, default=DEFAULT_APP)
+        item.add_argument("--receipt-store", type=Path,
+                          help="OTA receipt 路径；默认使用 --evidence/ota-receipts.json")
     run_parser = sub.choices["run"]
     run_parser.add_argument("--apply", action="store_true")
     run_parser.add_argument("--redo", action="append", default=[])
@@ -574,45 +724,60 @@ def main(argv=None) -> int:
     try:
         if args.command == "run":
             state = load_state(args.state, args.root, (PENDING_STAGE,), require_snapshot=True)
-            verify_guide_render(args.root)
-            timeout = step_timeout()
-            publish_step_timeout()                         # 写错当场报错，不等跑到第 6 步才发现
-            branch = release_branch(args.root)
-            record = args.quality_record.resolve() if args.quality_record else None
-            if record is not None and not record.is_file():
-                raise ValueError("--quality-record 不是文件：" + str(record))
-            if args.apply:
-                from release_state import reference
-                observations = state.get("observations", {})
-                if not isinstance(observations, dict):
-                    raise ValueError("发布状态缺少质量绑定")
-                quality_ref = observations.get("publish_quality")
-                manifest_ref = observations.get("publish_manifest")
-                bound_record = record
-                if bound_record is None and isinstance(quality_ref, dict):
-                    record_path = quality_ref.get("path")
-                    bound_record = Path(record_path) if isinstance(record_path, str) else None
-                if (bound_record is None or quality_ref != reference(bound_record) or
-                        manifest_ref != reference(bound_record.with_suffix(".manifest.json"))):
-                    raise ValueError("质量记录及清单未绑定本轮发布状态或已发生变化")
-                record = bound_record
-            steps = plan(str(args.root / ".venv/bin/python3"), app_version(args.root), branch, args.app, record)
-            def verify_source():
-                verify_snapshot(args.root, state)
+            lock = release_anchor.acquire_session_lock(args.root, state["anchor_id"]) if args.apply and isinstance(state.get("anchor_id"), str) else None
+            if lock is not None:
+                lock.__enter__()
+            try:
+                verify_guide_render(args.root)
+                timeout = step_timeout()
+                publish_step_timeout()                         # 写错当场报错，不等跑到第 6 步才发现
+                branch = release_branch(args.root)
+                record = args.quality_record.resolve() if args.quality_record else None
+                if record is not None and not record.is_file():
+                    raise ValueError("--quality-record 不是文件：" + str(record))
                 if args.apply:
-                    from release_state import reference
-                    if (record is None or quality_ref != reference(record) or
-                            manifest_ref != reference(record.with_suffix(".manifest.json"))):
-                        raise ValueError("质量记录及清单已发生变化，拒绝继续")
-            binding = binding_context(args.root, args.state, state) if args.apply else {}
-            return run_steps(args.root, args.evidence, steps, branch, apply=args.apply, redo=args.redo,
-                             timeout=timeout, since=publish_started_at(state), verify_source=verify_source,
-                             binding=binding)
+                    from tools.release_state import reference
+                    observations = state.get("observations", {})
+                    if not isinstance(observations, dict):
+                        raise ValueError("发布状态缺少质量绑定")
+                    quality_ref = observations.get("publish_quality")
+                    manifest_ref = observations.get("publish_manifest")
+                    bound_record = record
+                    if bound_record is None and isinstance(quality_ref, dict):
+                        record_path = quality_ref.get("path")
+                        bound_record = Path(record_path) if isinstance(record_path, str) else None
+                    if (bound_record is None or quality_ref != reference(bound_record) or
+                            manifest_ref != reference(bound_record.with_suffix(".manifest.json"))):
+                        raise ValueError("质量记录及清单未绑定本轮发布状态或已发生变化")
+                    record = bound_record
+                steps = plan(str(args.root / ".venv/bin/python3"), app_version(args.root), branch, args.app, record,
+                             state_path=args.state, receipt_store=args.receipt_store or args.evidence / "ota-receipts.json")
+                if args.apply and record is not None and isinstance(state.get("anchor_id"), str) \
+                        and isinstance(state.get("candidate_identity"), dict) \
+                        and isinstance(state.get("candidate_identity", {}).get("candidate_path"), str) \
+                        and isinstance(state.get("anchor_path"), str):
+                    validate_ota_resume_binding(args.root, state, args.evidence,
+                                                receipt_store=args.receipt_store or args.evidence / "ota-receipts.json")
+                def verify_source():
+                    verify_snapshot(args.root, state)
+                    if args.apply:
+                        from tools.release_state import reference
+                        if (record is None or quality_ref != reference(record) or
+                                manifest_ref != reference(record.with_suffix(".manifest.json"))):
+                            raise ValueError("质量记录及清单已发生变化，拒绝继续")
+                binding = binding_context(args.root, args.state, state) if args.apply else {}
+                return run_steps(args.root, args.evidence, steps, branch, apply=args.apply, redo=args.redo,
+                                 timeout=timeout, since=publish_started_at(state), verify_source=verify_source,
+                                 binding=binding)
+            finally:
+                if lock is not None:
+                    lock.__exit__(None, None, None)
         state = load_state(args.state, args.root, (PENDING_STAGE, COMPLETE_STAGE), require_snapshot=True)
         binding = binding_context(args.root, args.state, state)
         branch = release_branch(args.root)
         record = Path(binding["quality"]["path"])
-        bound_steps = plan(str(args.root / ".venv/bin/python3"), app_version(args.root), branch, args.app, record)
+        bound_steps = plan(str(args.root / ".venv/bin/python3"), app_version(args.root), branch, args.app, record,
+                           state_path=args.state, receipt_store=args.receipt_store or args.evidence / "ota-receipts.json")
         ok, problems = compose(args.root, args.evidence, args.publish_log, args.app, args.out,
                                publish_started_at(state), binding=binding, bound_steps=bound_steps)
     except ProcessGroupInterrupted as exc:
@@ -620,7 +785,7 @@ def main(argv=None) -> int:
         print("release_resume: 被信号 %s 终止，整个进程组已清理；已完成的步骤证据保留，被打断的那一步没有退出码，"
               "重跑本命令会重新执行它" % signal.Signals(signum).name, file=sys.stderr)
         return 128 + int(signum)
-    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         print("release_resume: %s" % exc, file=sys.stderr)
         return 2
     for problem in problems:

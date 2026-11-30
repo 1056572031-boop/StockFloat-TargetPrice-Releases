@@ -214,6 +214,125 @@ class RealMarketBoundaryRegressions(SFCase):
         self.assertAlmostEqual(out[2][2], 125.4976, places=3,
                                msg="单位推断应忽略异常首行，不能把后续因子10均价压低")
 
+    def test_index_tencent_rows_keep_prices_but_disable_inferred_average(self):
+        rows = [
+            "0930 2213.12 1116621 2858562016.63",
+            "0931 2214.00 1117000 2859390000.00",
+        ]
+        raw = minute_payload("20261113", rows, "sz399006")
+        now = datetime.datetime(2026, 11, 13, 10, 0, tzinfo=datetime.timezone.utc)
+        with mock.patch.object(q, "http_get", return_value=raw), \
+                mock.patch.object(q, "_is_trading_time", return_value=True), \
+                mock.patch.object(q, "_beijing_now", return_value=now):
+            out = minute_primary("sz399006")
+        self.assertEqual([(point[0], point[1]) for point in out],
+                         [("0930", 2213.12), ("0931", 2214.0)])
+        self.assertTrue(all(point[2] is None for point in out),
+                        "沪深指数腾讯回包不能推导均价，避免错误均价撑大图表纵轴")
+
+    def test_bare_index_uses_request_identity_for_average_suppression(self):
+        """裸 399006 真实请求走 sz399006，指数规则也必须跟着同一身份走。"""
+        rows = [
+            "0930 2213.12 1116621 2858562016.63",
+            "0931 2214.00 1117000 2859390000.00",
+        ]
+        raw = minute_payload("20261113", rows, "sz399006")
+        now = datetime.datetime(2026, 11, 13, 10, 0, tzinfo=datetime.timezone.utc)
+        with mock.patch.object(q, "http_get", return_value=raw), \
+                mock.patch.object(q, "_is_trading_time", return_value=True), \
+                mock.patch.object(q, "_beijing_now", return_value=now):
+            out = minute_primary("399006")
+        self.assertEqual([(point[0], point[1]) for point in out],
+                         [("0930", 2213.12), ("0931", 2214.0)])
+        self.assertTrue(all(point[2] is None for point in out))
+
+    def test_bare_shanghai_code_is_not_inferred_as_index(self):
+        """裸 000001 的腾讯请求虽走 sz000001，但不能凭裸码断言上证指数。"""
+        rows = ["0930 11.54 100 1154", "0931 11.55 200 2310"]
+        raw = minute_payload("20261113", rows, "sz000001")
+        now = datetime.datetime(2026, 11, 13, 10, 0, tzinfo=datetime.timezone.utc)
+        with mock.patch.object(q, "http_get", return_value=raw), \
+                mock.patch.object(q, "_is_trading_time", return_value=True), \
+                mock.patch.object(q, "_beijing_now", return_value=now):
+            out = minute_primary("000001")
+        self.assertEqual([point[2] for point in out], [11.54, 11.55])
+
+    def test_index_rows_with_invalid_data_still_filter_without_inventing_average(self):
+        rows = [
+            "0930 2213.12 1116621 2858562016.63",
+            "0931 bad 1117000 2859390000.00",
+            "0932 2214.00 0 0",
+            "not-a-minute 2214.00 1117000 2859390000.00",
+        ]
+        raw = minute_payload("20261113", rows, "sh000001")
+        now = datetime.datetime(2026, 11, 13, 10, 0, tzinfo=datetime.timezone.utc)
+        with mock.patch.object(q, "http_get", return_value=raw), \
+                mock.patch.object(q, "_is_trading_time", return_value=True), \
+                mock.patch.object(q, "_beijing_now", return_value=now):
+            out = minute_primary("sh000001")
+        self.assertEqual(out, [("0930", 2213.12, None), ("0932", 2214.0, None)])
+
+    def test_index_average_is_unchanged_when_using_eastmoney_fallback(self):
+        rows = ["2026-11-13 09:30,2200,2213.12,2215,2198,1,2,2210.50"]
+        raw = json.dumps({"data": {"trends": rows}})
+        with mock.patch.object(q, "_fetch_minute_primary", side_effect=q.QuoteDataError("primary failed")), \
+                mock.patch.object(q, "http_get", return_value=raw), \
+                fixed_clock(datetime.datetime(2026, 11, 13, 10, 0)):
+            out = q.fetch_minute("sz399006")
+        self.assertEqual(out, [("09:30", 2213.12, 2210.5)],
+                         "公共入口走东财备用源时仍应保留东财提供的真实均价")
+
+    def test_ordinary_stock_tencent_average_is_unchanged(self):
+        rows = ["0930 10.00 100 1000", "0931 10.10 200 2020"]
+        raw = minute_payload("20261113", rows, "sh600519")
+        now = datetime.datetime(2026, 11, 13, 10, 0, tzinfo=datetime.timezone.utc)
+        with mock.patch.object(q, "http_get", return_value=raw), \
+                mock.patch.object(q, "_is_trading_time", return_value=True), \
+                mock.patch.object(q, "_beijing_now", return_value=now):
+            out = minute_primary("sh600519")
+        self.assertEqual(out, [("0930", 10.0, 10.0), ("0931", 10.1, 10.1)])
+
+    def test_index_without_rows_remains_empty(self):
+        raw = minute_payload("20261113", [], "sz399006")
+        with mock.patch.object(q, "http_get", return_value=raw), \
+                mock.patch.object(q, "_is_trading_time", return_value=True), \
+                mock.patch.object(q, "_beijing_now", return_value=datetime.datetime(
+                    2026, 11, 13, 10, 0, tzinfo=datetime.timezone.utc)):
+            self.assertEqual(minute_primary("sz399006"), [])
+
+    def test_index_price_survives_missing_or_invalid_volume_amount_fields(self):
+        """指数只需有效价格；成交量额缺失或损坏不能丢掉该分钟价格点。"""
+        rows = [
+            "0930 2213.12",
+            "0931 2214.00 bad-quantity bad-amount",
+            "0932 2215.00 0 0",
+        ]
+        raw = minute_payload("20261113", rows, "sz399006")
+        now = datetime.datetime(2026, 11, 13, 10, 0, tzinfo=datetime.timezone.utc)
+        with mock.patch.object(q, "http_get", return_value=raw), \
+                mock.patch.object(q, "_is_trading_time", return_value=True), \
+                mock.patch.object(q, "_beijing_now", return_value=now):
+            out = minute_primary("sz399006")
+        self.assertEqual(out, [
+            ("0930", 2213.12, None),
+            ("0931", 2214.0, None),
+            ("0932", 2215.0, None),
+        ])
+
+        rows = [
+            "0930 125.250 18 2254.50",
+            "0931 125.576 790 990489.00",
+            "0932 125.598 2833 3555347.00",
+        ]
+        raw = minute_payload("20261113", rows, "sh113062")
+        with mock.patch.object(q, "http_get", lambda *a, **k: raw), \
+                mock.patch.object(q, "_is_trading_time", return_value=True), \
+                mock.patch.object(q, "_beijing_now", return_value=datetime.datetime(
+                    2026, 11, 13, 10, 0, tzinfo=datetime.timezone.utc)):
+            out = minute_primary("sh113062")
+        self.assertAlmostEqual(out[2][2], 125.4976, places=3,
+                               msg="单位推断应忽略异常首行，不能把后续因子10均价压低")
+
     def test_invalid_time_rows_do_not_change_minute_unit(self):
         rows = ["0930 10 100 1000", "bad 10 100 100000", "1600 10 100 100000"]
         raw = minute_payload("20261113", rows, "sh600519")

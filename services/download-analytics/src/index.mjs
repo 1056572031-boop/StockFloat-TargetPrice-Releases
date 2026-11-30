@@ -248,6 +248,13 @@ function invalidPage() {
 <p><a href="/">返回下载页</a>，或访问 <a href="${RELEASE_PAGE}">GitHub 官方发布页</a>。</p></body></html>`);
 }
 
+function unsupportedDevicePage() {
+  return html(403, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow">
+<title>暂不支持此设备下载</title><style>body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif;margin:48px auto;max-width:34em;padding:0 20px;line-height:1.8}@media(prefers-color-scheme:dark){body{background:#15181d;color:#f2f4f8}}a{color:#467fcf}</style></head>
+<body><main><h1>暂不支持此设备下载</h1><p>Skyrocket 目前仅支持 Mac 电脑使用，手机、平板以及 Windows、Linux 设备暂时无法安装。</p><p>我们正在逐步适配更多终端，感谢你的理解与关注。</p><p>请使用 Mac 电脑访问本页，再进行下载。</p><p><a href="/">返回下载页</a></p></main></body></html>`, { "cache-control": "no-store" });
+}
+
 // 统计说明：首页页脚的小链接指到这里。首页本身不再放整句说明（按负责人 B8 的要求），
 // 但这个入口让"点下载时会存一个随机编号 cookie"有处可查。
 function privacyPage() {
@@ -276,6 +283,34 @@ export function allowedAsset(version, asset) {
     `Skyrocket-${version}-SHA256SUMS.txt`,
     `Skyrocket-V${version}.dmg`,
   ]).has(asset);
+}
+
+// 只门控普通用户实际安装应用所需的两个包；源码与校验文件仍可用于审阅和核对。
+export function isInstallerAsset(version, asset) {
+  return typeof version === "string" && VERSION_RE.test(version) && (
+    asset === `Skyrocket-V${version}.dmg` || asset === `Skyrocket-${version}-macos.zip`
+  );
+}
+
+// Safari 通常不发 Client Hints，因此平台提示缺失时仍以明确的 Macintosh UA 放行；
+// 但任一明确移动或矛盾信号都优先拒绝。这个判断只能识别普通浏览器请求，不能证明物理硬件。
+export function isMacDesktopUserAgent(userAgent = "", clientPlatform = "", clientMobile = "") {
+  const ua = String(userAgent);
+  const platform = String(clientPlatform);
+  const mobile = String(clientMobile);
+  if (!ua || mobile === "?1") return false;
+  if (/\b(iPhone|iPad|iPod|Android|Windows Phone)\b/i.test(ua)) return false;
+  if (platform && !/^"?macOS"?$/i.test(platform)) return false;
+  if (/\bMobile\b/i.test(ua)) return false;
+  return /\bMacintosh\b|\bMac OS X\b/i.test(ua);
+}
+
+export function isMacDesktopRequest(request) {
+  return isMacDesktopUserAgent(
+    request.headers.get("user-agent") || "",
+    request.headers.get("sec-ch-ua-platform") || "",
+    request.headers.get("sec-ch-ua-mobile") || "",
+  );
 }
 
 export function releaseUrl(version, asset) {
@@ -469,10 +504,15 @@ function statsPage(data) {
 </body></html>`;
 }
 
-async function handleDownload(request, env, url, ctx) {
+async function handleDownload(request, env, url, ctx, failureContext) {
   const version = url.searchParams.get("version") || "";
   const asset = url.searchParams.get("asset") || "";
   const requestedRoute = url.searchParams.get("route") || "public";
+  // 异常可发生在令牌比对完成前；显式验收 route 或验收凭据都先标记为失败时绝不伪造成功的通路。
+  // 这只是 failureResponse 的保守分类，正常请求仍由 checkAuthorized 决定最终 route。
+  failureContext.downloadRoute = requestedRoute === "release-check" || request.headers.has("x-skyrocket-check") ||
+    /(?:^|;\s*)skyrocket_check=/.test(request.headers.get("cookie") || "") ? "release-check" : "public";
+  failureContext.requestedRoute = requestedRoute;
   if (!ROUTES.has(requestedRoute) || !allowedAsset(version, asset)) return invalidPage();
 
   // 令牌对得上就算内部通路，**不看 route 参数**：首页三个链接都不带 route，
@@ -485,7 +525,9 @@ async function handleDownload(request, env, url, ctx) {
     if (authorized === "missing") return json(503, { error: "check_not_configured" });
     return json(403, { error: "check_not_authorized" });
   }
+  failureContext.downloadRoute = route;
 
+  // HEAD 与明确的自动访问保留原有 302 契约：部署读回、爬虫与链接预取不能被普通用户设备门控误伤。
   if (request.method === "HEAD") {
     return new Response(null, { status: 302, headers: {
       location: releaseUrl(version, asset), "cache-control": "no-store",
@@ -493,13 +535,15 @@ async function handleDownload(request, env, url, ctx) {
     } });
   }
 
-  // 明确标识为自动访问时不下发 cookie、不写统计，但下载地址始终照常转跳。
-  // 不把无法识别的请求当机器人，宁可多记也不能让真实用户被误过滤。
   if (route === "public" && isAutomatedRequest(request)) {
     return new Response(null, { status: 302, headers: {
       location: releaseUrl(version, asset), "cache-control": "no-store",
       "x-content-type-options": "nosniff", "referrer-policy": "no-referrer",
     } });
+  }
+
+  if (route === "public" && isInstallerAsset(version, asset) && !isMacDesktopRequest(request)) {
+    return unsupportedDevicePage();
   }
 
   // 统计写库放到后台：D1 慢或不可用都不该拖慢、更不该挡住官方下载。
@@ -525,7 +569,7 @@ async function handleDownload(request, env, url, ctx) {
   return new Response(null, { status: 302, headers });
 }
 
-async function route(request, env, ctx) {
+async function route(request, env, ctx, failureContext) {
   const url = new URL(request.url);
   // HEAD 与 GET 走同一套读路由，正文由外层 fetch 统一剥掉。
   // 各分支只认 GET 的话，HEAD 会一路掉到最后的 404 —— 探活工具会把好站判成挂掉。
@@ -559,7 +603,7 @@ async function route(request, env, ctx) {
   if (reads && url.pathname === "/favicon.ico") return new Response(null, { status: 204 });
   if (url.pathname === "/download") {
     if (request.method !== "GET" && request.method !== "HEAD") return json(405, { error: "method_not_allowed" }, { allow: "GET, HEAD" });
-    return handleDownload(request, env, url, ctx);
+    return handleDownload(request, env, url, ctx, failureContext);
   }
   if (reads && url.pathname === "/owner") {
     if (!basicAuthorized(request, env)) {
@@ -597,14 +641,21 @@ async function route(request, env, ctx) {
 // 路由里冒出没想到的异常时的兜底：不让访客看到平台的通用错误页。
 // 统计或鉴权出问题不该挡住官方下载，所以合法的公开下载地址照样转跳；
 // 发布验收那条通路不装作成功，只回 500。本函数自己也不能抛。
-export function failureResponse(request, error) {
+export function failureResponse(request, error, context = {}) {
   try {
     console.error(JSON.stringify({ event: "request_failed", category: error?.name || "unknown" }));
     const url = new URL(request.url);
     if (url.pathname === "/download") {
       const version = url.searchParams.get("version") || "";
       const asset = url.searchParams.get("asset") || "";
-      if ((url.searchParams.get("route") || "public") === "public" && allowedAsset(version, asset)) {
+      if (context.downloadRoute !== "release-check" && context.requestedRoute !== "release-check" && allowedAsset(version, asset)) {
+        if (request.method === "HEAD" || isAutomatedRequest(request)) {
+          return new Response(null, { status: 302, headers: {
+            location: releaseUrl(version, asset), "cache-control": "no-store",
+            "x-content-type-options": "nosniff", "referrer-policy": "no-referrer",
+          } });
+        }
+        if (isInstallerAsset(version, asset) && !isMacDesktopRequest(request)) return unsupportedDevicePage();
         return new Response(null, { status: 302, headers: {
           location: releaseUrl(version, asset), "cache-control": "no-store",
           "x-content-type-options": "nosniff", "referrer-policy": "no-referrer",
@@ -626,10 +677,11 @@ export function failureResponse(request, error) {
 export default {
   async fetch(request, env, ctx) {
     let response;
+    const failureContext = {};
     try {
-      response = await route(request, env, ctx);
+      response = await route(request, env, ctx, failureContext);
     } catch (error) {
-      response = failureResponse(request, error);
+      response = failureResponse(request, error, failureContext);
     }
     // HEAD 的响应不允许带正文；集中剥一次，免得每条分支各自记得（漏一处就是 400/403 带 HTML）。
     return request.method === "HEAD" && response.body !== null

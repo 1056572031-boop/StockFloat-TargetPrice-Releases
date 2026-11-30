@@ -1,10 +1,13 @@
 *{box-sizing:border-box}
-:root{color-scheme:dark;--bg:#0f1216;--card:#171b21;--ink:#f2f4f8;--muted:#a9b2bf;--line:#2c333d;--soft:#1e242c;--dash:#566070;--red:#e0203a;--red-ink:#ff3b4e;--on-red:#fff;--badge:rgba(255,255,255,.2);--glow:rgba(224,32,58,.45);--ok:#4cc38a;--ring:#7aa7ff;--rim:rgba(255,255,255,.42);--app-icon:url(/assets/app-icon.png);
+:root{color-scheme:dark;--bg:#0f1216;--card:#171b21;--panel:#1d232c;--ink:#f2f4f8;--muted:#a9b2bf;--line:#2c333d;--soft:#1e242c;--dash:#566070;--red:#e0203a;--red-ink:#ff3b4e;--on-red:#fff;--badge:rgba(255,255,255,.2);--glow:rgba(224,32,58,.45);--ok:#4cc38a;--ring:#7aa7ff;--rim:rgba(255,255,255,.42);--app-icon:url(/assets/app-icon.png);
  font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif}
 html{scroll-behavior:smooth}
 body{position:relative;margin:0;background:var(--bg);color:var(--ink);line-height:1.65;min-height:100vh}
 .atmo{position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:0;background-size:56px 56px;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='56' height='56'%3E%3Cpath d='M56 0H0V56' fill='none' stroke='%23fff' stroke-opacity='.05'/%3E%3C/svg%3E")}
 .atmo img{position:absolute;top:0;left:0;width:100%;height:auto;opacity:.6}
+body.device-dialog-open{overflow:hidden}
+.device-dialog{position:fixed;inset:0;z-index:20;display:grid;place-items:center;padding:24px}.device-dialog[hidden]{display:none}.device-dialog__scrim{position:absolute;inset:0;background:rgba(0,0,0,.68)}.device-dialog__panel{position:relative;width:min(100%,420px);max-width:420px;max-height:calc(100vh - 48px);overflow:auto;padding:28px;border:1px solid var(--line);border-radius:20px;background:var(--panel);box-shadow:0 24px 64px rgba(0,0,0,.45)}.device-dialog__panel h2{margin:0 0 10px}.device-dialog__panel p{margin:0 0 12px;color:var(--muted)}.device-dialog__panel button{min-width:44px;min-height:44px;padding:10px 18px;border:1px solid var(--line);border-radius:10px;background:var(--soft);color:var(--ink);font:inherit;cursor:pointer}.device-dialog__panel button:focus-visible{outline:3px solid var(--ring);outline-offset:3px}
+
 .wrap{position:relative;z-index:1;width:min(1120px,100%);margin:0 auto;padding:0 40px}
 .top{display:flex;justify-content:space-between;align-items:center;height:64px}
 .brand{display:flex;gap:10px;align-items:center;font-weight:700;font-size:18px}
@@ -103,7 +106,9 @@ a:focus-visible,summary:focus{outline:3px solid var(--ring);outline-offset:3px}
 #goalt:focus-visible{outline-style:solid}
 .cta:focus-visible{outline-offset:4px}
 @media(max-width:980px){.hero{grid-template-columns:minmax(0,1fr);gap:36px}.stage{height:400px}.feat,.flow,.two{grid-template-columns:1fr}.nx{display:none}.wrap{padding:0 24px}h1{font-size:38px}.market-coverage{padding-top:48px}}
-@media(prefers-reduced-motion:reduce){.cta,.cta .go,.market-tags span{transition:none}.cta:hover,.cta:active,.market-tags span:hover{transform:none}.cta:hover .go{transform:none}html{scroll-behavior:auto}}
+@media(max-width:480px){.device-dialog{padding:16px}.device-dialog__panel{max-height:calc(100vh - 32px);padding:22px}}
+@media(prefers-reduced-motion:reduce){.device-dialog__panel{scroll-behavior:auto}}
+
 .mt12{margin-top:12px}
 .mb20{margin-bottom:20px}
 .sc-show{padding:72px 0 8px}
@@ -120,6 +125,6 @@ a:focus-visible,summary:focus{outline:3px solid var(--ring);outline-offset:3px}
 @media(forced-colors:active){
   .cta,.num,.pill{forced-color-adjust:none;border:1px solid ButtonText}.cta{background:ButtonFace;color:ButtonText}.num,.pill{background:Highlight;color:HighlightText}.box,.pic,.sc-shot{border-color:ButtonText}.nav a:hover,summary:hover{background:Highlight;color:HighlightText}
 }
-@media(prefers-contrast:more){
-  :root{--muted:#d0d6df;--line:#718096;--ring:#b8d4ff}.cta,.box,.pic,.sc-shot{border:2px solid currentColor}.cta{box-shadow:none}
-}
+@media(forced-colors:active){.device-dialog__scrim{background:Canvas}.device-dialog__panel{background:Canvas;color:CanvasText;border-color:CanvasText}.device-dialog__panel button{background:ButtonFace;color:ButtonText;border-color:ButtonText}}
+@media(prefers-reduced-motion:reduce){.cta,.cta .go,.market-tags span{transition:none}.cta:hover,.cta:active,.market-tags span:hover{transform:none}.cta:hover .go{transform:none}html{scroll-behavior:auto}}
+@media(prefers-contrast:more){:root{--muted:#d0d6df;--line:#718096;--ring:#b8d4ff}.cta,.box,.pic,.sc-shot{border:2px solid currentColor}.cta{box-shadow:none}}

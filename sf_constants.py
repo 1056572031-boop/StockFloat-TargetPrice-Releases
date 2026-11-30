@@ -44,9 +44,9 @@ MINUTE_URL = 'https://proxy.finance.qq.com/ifzqgtimg/appstock/app/minute/query?c
 SEARCH_URL = 'https://smartbox.gtimg.cn/s3/?v=2&q=%s&t=all'
 EASTMONEY_SEARCH_URL = 'https://searchapi.eastmoney.com/api/suggest/get?input=%s&type=14&token=%s&count=%s'
 EASTMONEY_TOKEN_DEFAULT = 'D43BF722C8E33BDC906FB84D85E326E8'
-APP_VERSION = '1.4.120'
+APP_VERSION = '1.4.121'
 # 强制更新协议的发布序号；由 tools/release_sequence.py 分配并由发布链核对账本。
-RELEASE_SEQUENCE = 1
+RELEASE_SEQUENCE = 2
 # PREFETCH_GAP / FORCE_GAP 从无副作用模块再导出，供产品常量兼容访问。
 # v1.3.52：测试隔离改为**自动生效**（不再只靠 run_tests.sh 设环境变量）
 #   实测：工程师直接敲 `python -m unittest tests.test_xxx` 会绕过 run_tests.sh 的

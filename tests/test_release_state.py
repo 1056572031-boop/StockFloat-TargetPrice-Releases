@@ -7,13 +7,15 @@ import json
 import os
 import plistlib
 import runpy
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from unittest import mock
+from unittest import mock  # discipline-ok(R5): state transition tests inject gate/evidence seams without external release actions
 
 from tests._base import SFCase
 from tools import release_state as release
+from tools import release_resume as resume
 
 
 class ReleaseStateCase(SFCase):
@@ -35,7 +37,7 @@ class ReleaseStateCase(SFCase):
         (self.root / ".gitignore").write_text("build/\n")
         self.git("add", ".")
         self.git("commit", "-qm", "fixture")
-        self.version = "fixture-version"
+        self.version = "9.9.9"
         self.console = contextlib.redirect_stdout(io.StringIO())
         self.console.__enter__()
         self.addCleanup(self.console.__exit__, None, None, None)
@@ -58,11 +60,46 @@ class ReleaseStateCase(SFCase):
         return subprocess.run(["git", "-C", str(self.root), *args], env=self.env, check=True,
                               capture_output=True, text=True)
 
+    def public_snapshot_receipt(self, *, status="passed", path=None, state=None, **extra):
+        state = state or release.validate(self.root, self.state, "source_open")
+        anchor = release.release_anchor.load_anchor(Path(state["anchor_path"]), root=self.root)
+        path = path or self.root / "build/public-snapshot-receipt.json"
+        log = path.with_suffix(".log")
+        log.write_text("snapshot log\n", encoding="utf-8")
+        import public_release
+
+        snapshot_tree = self.git("rev-parse", "HEAD").stdout.strip()
+        value = {
+            "schema_version": 1,
+            "status": status,
+            "anchor_id": anchor["anchor_id"],
+            "anchor_digest": release.release_anchor.anchor_digest(anchor),
+            "source_identity": anchor["source_identity"],
+            "snapshot_tree_token": snapshot_tree,
+            "snapshot_path": str(self.root),
+            "export_policy_token": public_release._snapshot_export_policy_token(),  # discipline-ok(R5): fixture receipt must use the internal policy-token seam
+            "argv": ["./run_tests.sh"],
+            "environment": {"required": {"SF_PUBLIC_REGRESSION": "1", "QT_QPA_PLATFORM": "offscreen"},
+                            "scrubbed": ["SF_GUARD_PROBE"], "git_prefix_excluded": True, "forwarded": {}},
+            "log_path": str(log),
+            "log_sha256": release.evidence.sha256_file(log),
+            "started_at": "2026-11-27T00:00:00+00:00",
+            "ended_at": "2026-11-27T00:00:01+00:00",
+            "exit_code": 0 if status == "passed" else 1,
+            "inflight": False,
+        }
+        value.update(extra)
+        path.write_text(json.dumps(value), encoding="utf-8")
+        return path
+
     def qualify(self):
+        return self.qualify_with_receipt(self.public_snapshot_receipt())
+
+    def qualify_with_receipt(self, receipt):
         with mock.patch.object(release.gate_stamp, "check", return_value=(True, "fixture")), \
                 mock.patch.object(release, "check_coverage"), \
                 mock.patch.object(release.public_docs_check, "problems", return_value=[]):
-            return release.qualify_source(self.root, self.state)
+            return release.qualify_source(self.root, self.state, receipt)
 
     def candidate(self):
         self.qualify()
@@ -90,7 +127,7 @@ class ReleaseStateCase(SFCase):
         receipt.write_text("fixture", encoding="utf-8")
         quality_ref, frozen_ref = release.reference(record), release.reference(receipt)
         state["observations"].update(candidate_quality=quality_ref, candidate_frozen=frozen_ref)
-        release.evidence.atomic_json(self.state, state)
+        release.release_anchor.write_atomic(self.state, state)
         with mock.patch.object(release, "candidate_evidence", return_value=(quality_ref, frozen_ref)):
             return release.begin_publish(self.root, self.state, record)
 
@@ -133,6 +170,157 @@ class ReleaseStateCase(SFCase):
         }))
         return path
 
+    def test_released_pending_resume_identity_keeps_frozen_anchor_when_head_advances(self):
+        state = self.candidate()
+        record = self.record()
+        with mock.patch.object(release.evidence, "verify_release_candidate", return_value=[]):
+            pending = self.begin_bound_candidate(record)
+        anchor = release.release_anchor.load_anchor(Path(pending["anchor_path"]), root=self.root)
+
+        (self.root / "post-publication.py").write_text("post = True\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "advance after publication")
+
+        identity = resume.resume_identity(self.root, self.state, pending)
+        self.assertEqual(identity["anchor_id"], anchor["anchor_id"])
+        self.assertEqual(identity["anchor_digest"], release.release_anchor.anchor_digest(anchor))
+        self.assertEqual(identity["candidate_digest"], pending["candidate_identity"]["candidate_digest"])
+        self.assertEqual(identity["frozen_commit"], pending["source"]["head"])
+
+    def test_released_pending_resume_identity_rejects_candidate_artifact_drift(self):
+        self.candidate()
+        record = self.record()
+        with mock.patch.object(release.evidence, "verify_release_candidate", return_value=[]):
+            pending = self.begin_bound_candidate(record)
+        self.archive.write_bytes(b"drifted after pending")
+
+        with self.assertRaisesRegex(ValueError, "candidate|artifact|drift|产物|漂移"):
+            resume.resume_identity(self.root, self.state, pending)
+
+    def test_source_qualification_requires_current_successful_public_snapshot_receipt(self):
+        with self.assertRaisesRegex(ValueError, "公开快照"):
+            release.qualify_source(self.root, self.state)
+
+        failed = self.public_snapshot_receipt(status="failed")
+        with mock.patch.object(release.gate_stamp, "check", return_value=(True, "fixture")), \
+                mock.patch.object(release, "check_coverage"), \
+                mock.patch.object(release.public_docs_check, "problems", return_value=[]), \
+                self.assertRaisesRegex(ValueError, "公开快照"):
+            self.qualify_with_receipt(failed)
+
+        passed = self.public_snapshot_receipt()
+        qualified = self.qualify_with_receipt(passed)
+        self.assertEqual(qualified["stage"], "source_qualified")
+        self.assertEqual(qualified["observations"]["public_snapshot"]["path"], str(passed.resolve()))
+
+    def test_source_qualification_rejects_incomplete_or_drifted_snapshot_receipts(self):
+        cases = (
+            ({"snapshot_tree_token": {}}, "快照树"),
+            ({"snapshot_tree_token": "b" * 40}, "快照.*树"),
+            ({"snapshot_path": str(self.root / "build/missing-snapshot")}, "快照目录"),
+            ({"export_policy_token": ""}, "导出策略"),
+            ({"export_policy_token": "changed-policy"}, "导出策略"),
+            ({"argv": []}, "argv"),
+            ({"inflight": True}, "inflight"),
+            ({"exit_code": 1}, "退出码"),
+            ({"log_sha256": "b" * 64}, "日志"),
+            ({"log_path": str(self.root / "build/missing.log")}, "日志"),
+        )
+        original_state = self.state.read_bytes()
+        for extra, message in cases:
+            self.state.write_bytes(original_state)
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, message):
+                self.qualify_with_receipt(self.public_snapshot_receipt(**extra))
+        self.state.write_bytes(original_state)
+        self.assertEqual(release.validate(self.root, self.state)["stage"], "source_open")
+
+    def test_public_snapshot_receipt_bound_to_anchor_cannot_be_reused_after_anchor_drift(self):
+        receipt = self.public_snapshot_receipt()
+        state = release.validate(self.root, self.state, "source_open")
+        anchor = release.release_anchor.load_anchor(Path(state["anchor_path"]), root=self.root)
+        changed = copy.deepcopy(anchor)
+        changed["source_identity"] = copy.deepcopy(changed["source_identity"])
+        changed["source_identity"]["head"] = "changed-anchor-source"
+        release.release_anchor.write_atomic(Path(state["anchor_path"]), changed)
+        with mock.patch.object(release.gate_stamp, "check", return_value=(True, "fixture")), \
+                mock.patch.object(release, "check_coverage"), \
+                mock.patch.object(release.public_docs_check, "problems", return_value=[]), \
+                self.assertRaisesRegex(ValueError, "锚点|anchor|源码身份|公开快照"):
+            release.qualify_source(self.root, self.state, receipt)
+
+    def test_concurrent_initialization_same_state_path_has_one_winner(self):
+        import concurrent.futures
+
+        def initialize():
+            try:
+                return release.init_state(self.root, self.state.with_name("concurrent-state.json"), self.version)
+            except (FileExistsError, ValueError):
+                return None
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: initialize(), range(2)))
+        self.assertEqual(sum(item is not None for item in results), 1)
+        self.assertEqual(json.loads((self.state.parent / "concurrent-state.json").read_text())["generation"], 0)
+
+    def test_public_advance_cannot_bypass_source_qualification(self):
+        before = self.state.read_bytes()
+
+        with self.assertRaisesRegex(ValueError, "qualify_source|资格"):
+            release.advance(self.root, self.state, "source_open", 0, "source_qualified")
+
+        self.assertEqual(self.state.read_bytes(), before)
+
+    def test_legacy_report_preserves_each_recorded_stage_after_source_changes(self):
+        legacy = json.loads(self.state.read_text(encoding="utf-8"))
+        for field in ("anchor_id", "anchor_path", "anchor_digest", "generation"):
+            legacy.pop(field, None)
+        (self.root / "x.py").write_text("changed after legacy release")
+        self.git("add", "x.py")
+        self.git("commit", "-qm", "advance HEAD after legacy release")
+
+        for stage in release.STAGES:
+            legacy["stage"] = stage
+            self.state.write_text(json.dumps(legacy), encoding="utf-8")
+
+            summary = release.report(self.root, self.state)
+
+            self.assertEqual(summary["recorded_stage"], stage)
+            self.assertEqual(summary["effective_stage"], stage)
+            self.assertNotIn("源码或文档已变化", " ".join(summary["blockers"]))
+
+    def test_cas_stage_and_generation_mismatch_does_not_write_state(self):
+        before = self.state.read_bytes()
+        with self.assertRaises(ValueError):
+            release.advance(self.root, self.state, "source_open", 99, "source_qualified")
+        self.assertEqual(self.state.read_bytes(), before)
+        with self.assertRaises(ValueError):
+            release.advance(self.root, self.state, "source_qualified", 0, "candidate_ready")
+        self.assertEqual(self.state.read_bytes(), before)
+
+    def test_historical_report_does_not_require_current_source_identity(self):
+        legacy = json.loads(self.state.read_text(encoding="utf-8"))
+        legacy["stage"] = "complete"
+        legacy.pop("anchor_id", None)
+        legacy.pop("anchor_path", None)
+        legacy.pop("anchor_digest", None)
+        legacy.pop("generation", None)
+        self.state.write_text(json.dumps(legacy), encoding="utf-8")
+        (self.root / "x.py").write_text("changed after release")
+        result = release.report(self.root, self.state)
+        self.assertEqual(result["recorded_stage"], "complete")
+        self.assertNotIn("源码或文档已变化", " ".join(result["blockers"]))
+
+    def test_old_state_cannot_advance_as_active_state(self):
+        legacy = json.loads(self.state.read_text(encoding="utf-8"))
+        legacy.pop("anchor_id", None)
+        legacy.pop("anchor_path", None)
+        legacy.pop("anchor_digest", None)
+        legacy.pop("generation", None)
+        legacy["stage"] = "source_qualified"
+        self.state.write_text(json.dumps(legacy), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "anchor|历史"):
+            release.advance(self.root, self.state, "source_qualified", 0, "candidate_ready")
+
     def test_walkthrough_rejects_wrong_version_incomplete_or_unisolated_evidence(self):
         state = self.candidate()
         evidence_path = self.walkthrough(state)
@@ -171,6 +359,11 @@ class ReleaseStateCase(SFCase):
         with self.assertRaisesRegex(ValueError, "版本不可读"):
             release.check_walkthrough(malformed_item, evidence_path)
 
+    def test_state_writes_use_release_anchor_atomic_primitive(self):
+        state_path = self.state.with_name("safe-state.json")
+        release.init_state(self.root, state_path, self.version)
+        self.assertEqual(json.loads(state_path.read_text())["generation"], 0)
+
     def test_snapshot_and_duplicate_init(self):
         state = release.validate(self.root, self.state, "source_open")
         self.assertEqual(state["source"]["head"], self.git("rev-parse", "HEAD").stdout.strip())
@@ -178,25 +371,844 @@ class ReleaseStateCase(SFCase):
         with self.assertRaisesRegex(ValueError, "不覆盖"):
             release.init_state(self.root, self.state, self.version)
 
+    def test_state_lock_uses_descriptor_relative_no_follow_primitive(self):
+        with mock.patch.object(release.release_anchor, "open_lock_descriptor", side_effect=AssertionError("unsafe lock primitive unused")):  # discipline-ok(R5): 直接替身内部锁入口以验证安全接线
+            with self.assertRaises(AssertionError):
+                release._state_lock(self.state)  # discipline-ok(R5): 验证 state 锁必须调用安全文件描述符入口
+
+
+    def test_persisted_anchor_identity_must_match_active_state_version(self):
+        state = release.validate(self.root, self.state, "source_open")  # discipline-ok(R5): 必须直接调用活动状态校验以证明持久化 anchor 身份绑定
+        anchor = release.release_anchor.load_anchor(Path(state["anchor_path"]), root=self.root)
+        anchor["version"] = "8.8.8"
+        anchor["source_identity"]["version"] = "8.8.8"
+        release.release_anchor.write_atomic(Path(state["anchor_path"]), anchor)
+        with self.assertRaisesRegex(ValueError, "发布状态与发布锚点身份|版本/源码身份"):
+            release.validate(self.root, self.state, "source_open")
+
+    def test_state_stores_session_identity_and_candidate_roles(self):
+        session_path = self.state.with_name("release-session.json")
+        self.assertFalse(session_path.exists())
+        state = release.validate(self.root, self.state, "source_open")
+        self.assertNotIn("session_id", state)
+        self.assertNotIn("session_path", state)
+        session_path.write_text("not a session")
+        candidate = self.candidate()
+        self.assertEqual(session_path.read_text(), "not a session")
+        self.assertEqual(set(candidate["artifacts"]), {"app", "dmg", "zip", "ota_manifest"})
+
+    def test_open_state_initialization_can_retry_without_replacing_anchor(self):
+        original_state = self.state.read_bytes()
+        original_anchor = Path(release.validate(self.root, self.state)["anchor_path"]).read_bytes()
+        resumed = release.prepare_open(self.root, self.state, self.version, baseline=None)
+        self.assertEqual(resumed["stage"], "source_open")
+        self.assertEqual(self.state.read_bytes(), original_state)
+        self.assertEqual(Path(resumed["anchor_path"]).read_bytes(), original_anchor)
+
+    def test_preflight_rejects_prequalified_state(self):
+        self.qualify()
+        with self.assertRaises(ValueError):
+            release.prepare_open(self.root, self.state, self.version)
+
+    def test_open_state_initialization_rejects_different_baseline(self):
+        baseline = self.git("rev-parse", "HEAD").stdout.strip()
+        with self.assertRaisesRegex(ValueError, "基线|baseline"):
+            release.prepare_open(self.root, self.state, self.version, baseline=baseline)
+
+    def test_init_cli_binds_explicit_release_baseline(self):
+        state_path = self.root / "build" / "new-release" / "baseline-state.json"
+        baseline = self.git("rev-parse", "HEAD").stdout.strip()
+        result = release.main(["init", "--root", str(self.root), "--state", str(state_path),
+                               "--version", self.version, "--baseline", baseline])
+        self.assertEqual(result, 0)
+        state = json.loads(state_path.read_text())
+        anchor = release.release_anchor.load_anchor(Path(state["anchor_path"]))
+        self.assertEqual(anchor["baseline"], baseline)
+
+    def test_init_rejects_existing_anchor_with_different_baseline(self):
+        state_path = self.root / "build" / "another-state.json"
+        baseline = self.git("rev-parse", "HEAD").stdout.strip()
+        with self.assertRaisesRegex(ValueError, "基线|baseline"):
+            release.init_state(self.root, state_path, self.version, baseline=baseline)
+        self.assertFalse(state_path.exists())
+
+    def test_init_ignores_existing_session_and_accepts_explicit_anchor(self):
+        session_path = self.state.with_name("release-session.json")
+        session_path.write_text("invalid legacy draft")
+        other = self.state.with_name("other-state.json")
+        anchor = self.state.with_name("custom-anchor.json")
+        state = release.init_state(self.root, other, self.version, anchor_path=anchor)
+        self.assertEqual(state["anchor_path"], str(anchor))
+        self.assertEqual(session_path.read_text(), "invalid legacy draft")
+        release.validate(self.root, other)
+
+    def test_legacy_finish_after_source_changes(self):
+        self.candidate()
+        record = self.record()
+        with mock.patch.object(release.evidence, "verify_release_candidate", return_value=[]):
+            pending = self.begin_bound_candidate(record)
+        complete = self.record(complete=True)
+        value = json.loads(complete.read_text())
+        value["artifact_fingerprint"] = {"source": pending["source"]["gate_fingerprint"]}
+        complete.write_text(json.dumps(value))
+        readback = self.root / "build/readback.json"
+        readback.write_text(json.dumps(self.acceptance_value(pending)))
+        walkthrough = self.walkthrough(pending)
+        for field in ("anchor_id", "anchor_path", "anchor_digest", "generation"):
+            pending.pop(field, None)
+        self.state.write_text(json.dumps(pending))
+        (self.root / "x.py").write_text("changed after release")
+        with self.assertRaises(ValueError):
+            release.finish(self.root, self.state, complete, readback, walkthrough)
+        self.assertEqual(release.validate_historical(self.state)["stage"], "released_pending_acceptance")
+
+    def test_new_state_binds_an_immutable_anchor_and_zero_generation(self):
+        state = release.validate(self.root, self.state, "source_open")
+
+        self.assertRegex(state["anchor_id"], r"^REL-[0-9a-f]{12}$")
+        self.assertEqual(state["anchor_path"], str(self.state.with_name("release-anchor.json")))
+        self.assertEqual(state["generation"], 0)
+        anchor = release.release_anchor.load_anchor(Path(state["anchor_path"]))
+        self.assertEqual(anchor["anchor_id"], state["anchor_id"])
+        self.assertEqual(release.release_anchor.anchor_digest(anchor), state["anchor_digest"])
+
+    def test_absolute_paths_using_tmp_alias_remain_bound_to_release_root(self):
+        real_prefix = "/private/var/"
+        self.assertTrue(str(self.root).startswith(real_prefix), "fixture requires macOS /var alias")
+        alias_root = Path(str(self.root).replace(real_prefix, "/var/", 1))
+        alias_state = alias_root / "build" / "alias-state.json"
+
+        state = release.init_state(alias_root, alias_state, self.version)
+
+        self.assertEqual(state["stage"], "source_open")
+        self.assertEqual(release.validate(alias_root, alias_state)["anchor_id"], state["anchor_id"])
+
+    def test_relative_anchor_path_resolves_from_state_directory_not_cwd(self):
+        import os
+
+        state_path = self.root / "nested" / "state.json"
+        cwd = self.root / "unrelated-cwd"
+        cwd.mkdir()
+        previous = Path.cwd()
+        os.chdir(cwd)
+        self.addCleanup(lambda: os.chdir(previous))
+
+        state = release.init_state(self.root, state_path, self.version,
+                                   anchor_path=Path("relative-anchor.json"))
+
+        self.assertEqual(Path(state["anchor_path"]), state_path.parent / "relative-anchor.json")
+        self.assertTrue((state_path.parent / "relative-anchor.json").is_file())
+        self.assertFalse((cwd / "relative-anchor.json").exists())
+        release.validate(self.root, state_path, "source_open")
+
+    def test_external_quality_record_can_be_bound_and_revalidated(self):
+        state = self.candidate()
+        external = Path(tempfile.mkdtemp(prefix="sf-quality-external-"))
+        self.addCleanup(shutil.rmtree, external, ignore_errors=True)
+        record = external / "quality.json"
+        receipt = external / "candidate-freeze-receipt.json"
+        receipt.write_text("fixture", encoding="utf-8")
+        roles = {}
+        for role, item in state["artifacts"].items():
+            roles[role] = {"path": item["path"],
+                           **{key: item[key] for key in ("sha256", "entries", "kind", "content_sha256") if key in item}}
+        record.write_text(json.dumps({
+            "release_artifacts": {"version": self.version, "roles": roles},
+            "release_qualification": {"stage": "pre_release"},
+            "timeline": {"events": [{"event": "candidate_frozen", "status": "verified",
+                                        "evidence_path": str(receipt)}]},
+        }), encoding="utf-8")
+        timeline = {"errors": [], "events": [{"event": "candidate_frozen", "status": "verified",
+                                               "evidence_path": receipt.name}]}
+        with mock.patch.object(release.evidence, "verify_release_candidate", return_value=[]), \
+                mock.patch.object(release.evidence, "release_timeline", return_value=timeline):
+            bound = release.bind_candidate_evidence(self.root, self.state, record)
+        self.assertEqual(bound["stage"], "candidate_ready")
+        self.assertEqual(bound["observations"]["candidate_quality"]["path"], str(record.resolve()))
+        validated = release.validate(self.root, self.state, "candidate_ready")
+        self.assertEqual(validated["observations"]["candidate_frozen"]["path"], str(receipt.resolve()))
+
+    def test_bind_candidate_rejects_freeze_receipt_drift_before_cas_write(self):
+        state = self.candidate()
+        record = self.record()
+        receipt = self.root / "build/candidate-freeze-receipt.json"
+        receipt.write_text("before", encoding="utf-8")
+        timeline = {
+            "errors": [],
+            "events": [{"event": "candidate_frozen", "status": "verified",
+                         "evidence_path": receipt.name}],
+        }
+        original = release.candidate_evidence
+        calls = 0
+
+        def drift_after_preflight(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                receipt.write_text("after", encoding="utf-8")
+            return original(*args, **kwargs)
+
+        with mock.patch.object(release, "quality", return_value={}), \
+                mock.patch.object(release.evidence, "release_timeline", return_value=timeline), \
+                mock.patch.object(release, "candidate_evidence", side_effect=drift_after_preflight), \
+                self.assertRaisesRegex(ValueError, "候选冻结|变化"):
+            release.bind_candidate_evidence(self.root, self.state, record)
+
+        current = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertEqual(current["stage"], state["stage"])
+        self.assertEqual(current["generation"], state["generation"])
+        self.assertNotIn("candidate_quality", current["observations"])
+
+    def test_begin_publish_rejects_quality_or_receipt_drift_before_cas_write(self):
+        state = self.candidate()
+        record = self.record()
+        receipt = self.root / "build/candidate-freeze-receipt.json"
+        receipt.write_text("before", encoding="utf-8")
+        quality_ref, frozen_ref = release.reference(record), release.reference(receipt)
+        bound = json.loads(self.state.read_text(encoding="utf-8"))
+        bound["observations"].update(candidate_quality=quality_ref, candidate_frozen=frozen_ref)
+        release.release_anchor.write_atomic(self.state, bound)
+        timeline = {
+            "errors": [],
+            "events": [{"event": "candidate_frozen", "status": "verified",
+                         "evidence_path": receipt.name}],
+        }
+        original = release.candidate_evidence
+        calls = 0
+
+        def drift_after_preflight(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                receipt.write_text("after", encoding="utf-8")
+            return original(*args, **kwargs)
+
+        with mock.patch.object(release, "quality", return_value={}), \
+                mock.patch.object(release.evidence, "release_timeline", return_value=timeline), \
+                mock.patch.object(release, "candidate_evidence", side_effect=drift_after_preflight), \
+                self.assertRaisesRegex(ValueError, "候选冻结|变化"):
+            release.begin_publish(self.root, self.state, record)
+
+        current = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertEqual(current["stage"], state["stage"])
+        self.assertEqual(current["generation"], state["generation"])
+
+    def test_finish_rejects_each_locked_acceptance_input_drift(self):
+        self.candidate()
+        record = self.record()
+        with mock.patch.object(release.evidence, "verify_release_candidate", return_value=[]):
+            pending = self.begin_bound_candidate(record)
+        complete = self.record(complete=True)
+        value = json.loads(complete.read_text())
+        value["artifact_fingerprint"] = {"source": pending["source"]["gate_fingerprint"]}
+        complete.write_text(json.dumps(value))
+        readback = self.root / "build/readback.json"
+        report = self.acceptance_value(pending)
+        readback.write_text(json.dumps(report))
+        walkthrough = self.walkthrough(pending)
+        original_reference = release.reference
+        original_load = release.evidence.load
+        original_walkthrough = release.check_walkthrough
+        original_cas = release._cas_transition  # discipline-ok(R5): inject drift only after locked acceptance update begins
+        for mode, message in (("readback", "发布后读回"), ("publication", "公开发布回执"),
+                              ("download", "下载证据"), ("walkthrough", "装机点击走查")):
+            locked = False
+
+            def enter_locked(*args, **kwargs):
+                nonlocal locked
+                locked = True
+                return original_cas(*args, **kwargs)
+
+            def changed_reference(path, *args, **kwargs):
+                result = original_reference(path, *args, **kwargs)
+                if locked and ((mode == "publication" and str(path) == report["publication"]["path"])
+                               or (mode == "download" and str(path) in {
+                                   item["path"] for item in report["downloaded_files"].values()})):
+                    return dict(result, sha256="changed")
+                return result
+
+            def changed_load(path):
+                result = original_load(path)
+                return dict(result, changed=True) if locked and mode == "readback" and Path(path) == readback else result
+
+            def changed_walkthrough(*args):
+                result = original_walkthrough(*args)
+                return dict(result, sha256="changed") if locked and mode == "walkthrough" else result
+
+            with self.subTest(mode=mode), \
+                    mock.patch.object(release, "_cas_transition", side_effect=enter_locked), \
+                    mock.patch.object(release, "reference", side_effect=changed_reference), \
+                    mock.patch.object(release.evidence, "load", side_effect=changed_load), \
+                    mock.patch.object(release, "check_walkthrough", side_effect=changed_walkthrough):
+                with self.assertRaisesRegex(ValueError, message):
+                    release.finish(self.root, self.state, complete, readback, walkthrough)
+            self.assertEqual(json.loads(self.state.read_text())["stage"], pending["stage"])
+
+    def test_public_snapshot_policy_log_and_locked_receipt_rejection(self):
+        receipt = self.public_snapshot_receipt()
+        import public_release
+        with mock.patch.object(public_release, "_snapshot_export_policy_token", side_effect=OSError("policy unavailable")):
+            with self.assertRaisesRegex(ValueError, "导出策略"):
+                self.qualify_with_receipt(receipt)
+        payload = json.loads(receipt.read_text())
+        receipt.write_text(json.dumps(dict(payload, log_path=None)))
+        with self.assertRaisesRegex(ValueError, "日志身份"):
+            self.qualify_with_receipt(receipt)
+        receipt.write_text(json.dumps(payload))
+        original = release._public_snapshot_receipt  # discipline-ok(R5): simulate replacement between preflight and locked receipt recheck
+        calls = 0
+
+        def changed_receipt(*args):
+            nonlocal calls
+            result = original(*args)
+            calls += 1
+            return dict(result, sha256="changed") if calls > 1 else result
+
+        with mock.patch.object(release, "_public_snapshot_receipt", side_effect=changed_receipt):
+            with self.assertRaisesRegex(ValueError, "提交前发生变化"):
+                self.qualify_with_receipt(receipt)
+
+    def test_finish_legacy_routes_to_historical_cas_without_forging_generation(self):
+        self.candidate()
+        record = self.record()
+        with mock.patch.object(release.evidence, "verify_release_candidate", return_value=[]):
+            pending = self.begin_bound_candidate(record)
+        complete = self.record(complete=True)
+        value = json.loads(complete.read_text())
+        value["artifact_fingerprint"] = {"source": pending["source"]["gate_fingerprint"]}
+        complete.write_text(json.dumps(value))
+        readback = self.root / "build/readback.json"
+        readback.write_text(json.dumps(self.acceptance_value(pending)))
+        walkthrough = self.walkthrough(pending)
+        legacy = dict(pending)
+        legacy.pop("generation")
+        with mock.patch.object(release, "validate", return_value=legacy), \
+                mock.patch.object(release, "_legacy_state", return_value=legacy) as historical, \
+                mock.patch.object(release, "_cas_transition", return_value={"stage": "complete"}) as transition:
+            self.assertEqual(release.finish(self.root, self.state, complete, readback, walkthrough)["stage"], "complete")
+            historical.assert_called_once_with(self.state, "released_pending_acceptance")
+            self.assertTrue(transition.call_args.kwargs["historical"])
+            self.assertIsNone(transition.call_args.args[3])
+
+    def test_prepared_publish_keeps_frozen_candidate_after_head_advances(self):
+        state = self.candidate()
+        record = self.record()
+        receipt = self.root / "build/frozen-receipt.json"
+        receipt.write_text("frozen", encoding="utf-8")
+        refs = release.reference(record), release.reference(receipt)
+        state["observations"].update(candidate_quality=refs[0], candidate_frozen=refs[1])
+        release.release_anchor.write_atomic(self.state, state)
+        (self.root / "x.py").write_text("value = 2\n")
+        self.git("add", "x.py")
+        self.git("commit", "-qm", "maintenance after candidate freeze")
+        with mock.patch.object(release, "quality", return_value={}), \
+                mock.patch.object(release, "candidate_evidence", return_value=refs):
+            with self.assertRaisesRegex(ValueError, "已失效|变化"):
+                release.begin_publish(self.root, self.state, record, prepared=False)
+            pending = release.begin_publish(self.root, self.state, record, prepared=True)
+        self.assertEqual(pending["stage"], "released_pending_acceptance")
+        self.assertEqual(pending["source"], state["source"])
+        self.assertEqual(pending["candidate_identity"], state["candidate_identity"])
+
+    def test_finish_rejects_quality_manifest_drift_before_cas_write(self):
+        self.candidate()
+        record = self.record()
+        with mock.patch.object(release.evidence, "verify_release_candidate", return_value=[]):
+            pending = self.begin_bound_candidate(record)
+        complete = self.record(complete=True)
+        complete_value = json.loads(complete.read_text())
+        complete_value["artifact_fingerprint"] = {"source": pending["source"]["gate_fingerprint"]}
+        complete.write_text(json.dumps(complete_value))
+        manifest = complete.with_suffix(".manifest.json")
+        readback = self.root / "build/readback.json"
+        readback.write_text(json.dumps(self.acceptance_value(pending)))
+        walkthrough = self.walkthrough(pending)
+        original = release._cas_transition  # discipline-ok(R5): 必须在提交边界注入真实文件漂移
+
+        def mutate_before_commit(*args, **kwargs):
+            manifest.write_text('{"changed": true}')
+            return original(*args, **kwargs)
+
+        with mock.patch.object(release, "_cas_transition", side_effect=mutate_before_commit):
+            with self.assertRaisesRegex(ValueError, "质量|变化"):
+                release.finish(self.root, self.state, complete, readback, walkthrough)
+        current = json.loads(self.state.read_text())
+        self.assertEqual(current["stage"], pending["stage"])
+        self.assertEqual(current["generation"], pending["generation"])
+
+    def test_finish_rejects_walkthrough_drift_before_cas_write(self):
+        self.candidate()
+        record = self.record()
+        with mock.patch.object(release.evidence, "verify_release_candidate", return_value=[]):
+            pending = self.begin_bound_candidate(record)
+        complete = self.record(complete=True)
+        complete_value = json.loads(complete.read_text())
+        complete_value["artifact_fingerprint"] = {"source": pending["source"]["gate_fingerprint"]}
+        complete.write_text(json.dumps(complete_value))
+        readback = self.root / "build/readback.json"
+        readback.write_text(json.dumps(self.acceptance_value(pending)))
+        walkthrough = self.walkthrough(pending)
+        original = release.check_walkthrough
+        calls = 0
+
+        def drift_after_preflight(app, evidence_path):
+            nonlocal calls
+            result = original(app, evidence_path)
+            calls += 1
+            if calls == 1:
+                value = json.loads(evidence_path.read_text(encoding="utf-8"))
+                value["summary"]["ok"] = False
+                value["summary"]["passed"] = 5
+                value["summary"]["failed"] = 1
+                evidence_path.write_text(json.dumps(value), encoding="utf-8")
+            return result
+
+        with mock.patch.object(release, "check_walkthrough", side_effect=drift_after_preflight), \
+                self.assertRaisesRegex(ValueError, "走查|完整通过"):
+            release.finish(self.root, self.state, complete, readback, walkthrough)
+
+        current = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertEqual(current["stage"], pending["stage"])
+        self.assertEqual(current["generation"], pending["generation"])
+
+    def test_advance_serializes_concurrent_cas_writers(self):
+        import concurrent.futures
+        import threading
+        self.qualify()
+        barrier = threading.Barrier(2)
+        original = release.validate
+
+        def delayed(*args):
+            result = original(*args)
+            try:
+                barrier.wait(timeout=1)
+            except threading.BrokenBarrierError:
+                pass
+            return result
+
+        def run():
+            try:
+                return release.advance(self.root, self.state, "source_qualified", 1, "candidate_ready")
+            except ValueError:
+                return None
+
+        with mock.patch.object(release, "validate", side_effect=delayed), \
+                concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: run(), range(2)))
+        self.assertEqual(sum(result is not None for result in results), 1)
+
+    def test_advance_uses_stage_and_generation_cas_without_changing_anchor(self):
+        qualified = self.qualify()
+        anchor_before = Path(qualified["anchor_path"]).read_bytes()
+
+        advanced = release.advance(self.root, self.state, "source_qualified", 1, "candidate_ready")
+
+        self.assertEqual(advanced["stage"], "candidate_ready")
+        self.assertEqual(advanced["generation"], 2)
+        self.assertEqual(Path(advanced["anchor_path"]).read_bytes(), anchor_before)
+        with self.assertRaisesRegex(ValueError, "source_qualified"):
+            release.advance(self.root, self.state, "source_qualified", 1, "candidate_ready")
+        with self.assertRaisesRegex(ValueError, "source_open"):
+            release.advance(self.root, self.state, "source_open", 2, "candidate_ready")
+
+    def test_active_state_rejects_invalid_generation_and_anchor_source_drift(self):
+        state = json.loads(self.state.read_text(encoding="utf-8"))
+        for generation in (None, True, -1):
+            changed = copy.deepcopy(state)
+            changed["generation"] = generation
+            self.state.write_text(json.dumps(changed), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                release.validate(self.root, self.state)
+        self.state.write_text(json.dumps(state), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            release.advance(self.root, self.state, "source_open", None, "source_qualified")
+        self.assertEqual(json.loads(self.state.read_text())["stage"], "source_open")
+
+        (self.root / "x.py").write_text("changed source")
+        other = self.root / "build/other-state.json"
+        with self.assertRaises(ValueError):
+            release.init_state(self.root, other, self.version, anchor_path=Path(state["anchor_path"]))
+        self.assertFalse(other.exists())
+
+    def test_historical_validation_accepts_legacy_state_but_active_validation_rejects_it(self):
+        legacy = json.loads(self.state.read_text(encoding="utf-8"))
+        for field in ("anchor_id", "anchor_path", "anchor_digest", "generation"):
+            legacy.pop(field, None)
+        self.state.write_text(json.dumps(legacy), encoding="utf-8")
+
+        for stage in release.STAGES:
+            legacy["stage"] = stage
+            self.state.write_text(json.dumps(legacy), encoding="utf-8")
+            historical = release.validate_historical(self.state, stage)
+            self.assertEqual(historical["stage"], stage)
+            with self.assertRaisesRegex(ValueError, "anchor|历史发布状态"):
+                release.validate(self.root, self.state, stage)
+            summary = release.report(self.root, self.state)
+            self.assertEqual(summary["recorded_stage"], stage)
+            self.assertFalse(summary["complete"])
+
+    def _candidate_artifacts(self):
+        return {"app": self.app, "dmg": self.dmg, "zip": self.archive, "ota_manifest": self.ota}
+
+    def test_recover_candidate_cli_accepts_only_anchor_bound_transaction(self):
+        self.qualify()
+        pending = release.begin_candidate(self.root, self.state, self.version, self._candidate_artifacts())
+        result = release.main(["recover-candidate", "--root", str(self.root),
+                               "--state", str(self.state)])
+        self.assertEqual(result, 0)
+        self.assertEqual(json.loads(self.state.read_text())["stage"], "candidate_ready")
+        self.assertFalse(Path(pending["pending_path"]).exists())
+
+    def test_prepare_candidate_recovers_pending_transaction_before_creating_another(self):
+        self.qualify()
+        pending = release.begin_candidate(self.root, self.state, self.version, self._candidate_artifacts())
+        recovered = release.make_candidate(self.root, self.state, self.version, self.app, self.dmg,
+                                           self.archive, self.ota)
+        self.assertEqual(recovered["stage"], "candidate_ready")
+        self.assertEqual(recovered["candidate_identity"]["transaction_id"], pending["transaction_id"])
+
+    def test_begin_candidate_writes_pending_without_advancing_state(self):
+        qualified = self.qualify()
+
+        pending = release.begin_candidate(self.root, self.state, self.version, self._candidate_artifacts())
+
+        self.assertEqual(pending["status"], "candidate_pending")
+        self.assertEqual(set(pending["artifacts"]), {"app", "dmg", "zip", "ota_manifest"})
+        self.assertEqual(json.loads(self.state.read_text())["stage"], "source_qualified")
+        self.assertEqual(json.loads(self.state.read_text())["generation"], qualified["generation"])
+        self.assertTrue(Path(pending["pending_path"]).is_file())
+        self.assertFalse(Path(pending["candidate_path"]).exists())
+
+    def test_begin_candidate_requires_all_roles_and_exact_ota_zip_binding(self):
+        self.qualify()
+        for missing in ("app", "dmg", "zip", "ota_manifest"):
+            artifacts = self._candidate_artifacts()
+            artifacts.pop(missing)
+            with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, "角色|role"):
+                release.begin_candidate(self.root, self.state, self.version, artifacts)
+
+        invalid_manifest = json.loads(self.ota.read_text())
+        invalid_manifest["archive"]["sha256"] = "0" * 64
+        self.ota.write_text(json.dumps(invalid_manifest))
+        with self.assertRaisesRegex(ValueError, "OTA|ZIP"):
+            release.begin_candidate(self.root, self.state, self.version, self._candidate_artifacts())
+
+    def test_commit_candidate_writes_child_then_state_and_cleans_pending(self):
+        self.qualify()
+        pending = release.begin_candidate(self.root, self.state, self.version, self._candidate_artifacts())
+
+        committed = release.commit_candidate(self.root, self.state, pending["transaction_id"])
+
+        self.assertEqual(committed["stage"], "candidate_ready")
+        self.assertEqual(committed["candidate_identity"]["transaction_id"], pending["transaction_id"])
+        self.assertTrue(Path(pending["candidate_path"]).is_file())
+        self.assertFalse(Path(pending["pending_path"]).exists())
+        self.assertEqual(release.validate_candidate(self.root, committed)["parent_anchor_id"],
+                         committed["anchor_id"])
+        child = json.loads(Path(pending["candidate_path"]).read_text())
+        self.assertEqual(child["candidate_generation"], pending["generation"] + 1)
+        self.assertEqual(committed["candidate_identity"]["candidate_generation"],
+                         child["candidate_generation"])
+        self.assertEqual(committed["generation"], child["candidate_generation"])
+
+    def test_active_candidate_validation_rechecks_child_and_state_bindings(self):
+        self.candidate()
+        state_before = json.loads(self.state.read_text())
+        child_path = Path(state_before["candidate_identity"]["candidate_path"])
+        child_before = child_path.read_bytes()
+        self.assertEqual(release.validate(self.root, self.state, "candidate_ready")["stage"],
+                         "candidate_ready")
+
+        child_path.unlink()
+        with self.assertRaisesRegex(ValueError, "candidate child"):
+            release.validate(self.root, self.state, "candidate_ready")
+        child_path.write_bytes(child_before)
+
+        tampered = json.loads(child_before)
+        tampered["candidate_generation"] += 1
+        child_path.write_text(json.dumps(tampered))
+        state_with_new_digest = json.loads(self.state.read_text())
+        state_with_new_digest["candidate_identity"]["candidate_digest"] = release.release_anchor.candidate_digest(tampered)
+        state_with_new_digest["candidate_identity"]["candidate_generation"] = tampered["candidate_generation"]
+        self.state.write_text(json.dumps(state_with_new_digest))
+        with self.assertRaisesRegex(ValueError, "generation"):
+            release.validate(self.root, self.state, "candidate_ready")
+        self.state.write_text(json.dumps(state_before))
+        child_path.write_bytes(child_before)
+
+        alternate = self.root / "build/alternate.zip"
+        alternate.write_bytes(b"alternate archive")
+        state_with_different_artifact = json.loads(self.state.read_text())
+        state_with_different_artifact["artifacts"]["zip"] = release.reference(alternate, self.root)
+        self.state.write_text(json.dumps(state_with_different_artifact))
+        with self.assertRaisesRegex(ValueError, "candidate.*artifact|候选产物|发布状态 artifacts"):
+            release.validate(self.root, self.state, "candidate_ready")
+
+        self.state.write_text(json.dumps(state_before))
+        child_path.write_bytes(child_before)
+
+    def test_commit_candidate_rejects_tampered_pending_before_child_write(self):
+        self.qualify()
+        pending = release.begin_candidate(self.root, self.state, self.version, self._candidate_artifacts())
+        pending_path = Path(pending["pending_path"])
+        before_state = self.state.read_bytes()
+        tampered = json.loads(pending_path.read_text())
+        tampered["candidate"]["candidate_generation"] += 1
+        pending_path.write_text(json.dumps(tampered))
+
+        with self.assertRaisesRegex(ValueError, "generation|pending payload"):
+            release.commit_candidate(self.root, self.state, pending["transaction_id"])
+
+        self.assertFalse(Path(pending["candidate_path"]).exists())
+        self.assertEqual(self.state.read_bytes(), before_state)
+        self.assertTrue(pending_path.exists())
+
+    def test_begin_candidate_fails_closed_when_an_orphan_pending_exists(self):
+        self.qualify()
+        pending = release.begin_candidate(self.root, self.state, self.version, self._candidate_artifacts())
+        before_state = self.state.read_bytes()
+
+        with self.assertRaisesRegex(ValueError, "pending|候选事务"):
+            release.begin_candidate(self.root, self.state, self.version, self._candidate_artifacts())
+
+        self.assertEqual(self.state.read_bytes(), before_state)
+        self.assertEqual(list(self.state.parent.glob("candidate-*.pending.json")),
+                         [Path(pending["pending_path"])])
+
+    def test_recover_candidate_transaction_cleans_pending_after_state_cas(self):
+        self.qualify()
+        pending = release.begin_candidate(self.root, self.state, self.version, self._candidate_artifacts())
+        with mock.patch.object(release, "_remove_pending", side_effect=OSError("cleanup interrupted")):
+            with self.assertRaisesRegex(OSError, "cleanup"):
+                release.commit_candidate(self.root, self.state, pending["transaction_id"])
+        self.assertEqual(release.validate(self.root, self.state)["stage"], "candidate_ready")
+        self.assertTrue(Path(pending["pending_path"]).exists())
+
+        recovered = release.recover_candidate_transaction(self.root, self.state)
+
+        self.assertEqual(recovered["stage"], "candidate_ready")
+        self.assertFalse(Path(pending["pending_path"]).exists())
+
+    def test_recover_candidate_transaction_finishes_child_and_state_two_phase_gap(self):
+        self.qualify()
+        pending = release.begin_candidate(self.root, self.state, self.version, self._candidate_artifacts())
+        original = release._cas_transition  # discipline-ok(R5): inject an interruption at the state CAS boundary
+        with mock.patch.object(release, "_cas_transition", side_effect=OSError("simulated interruption")):
+            with self.assertRaisesRegex(OSError, "interruption"):
+                release.commit_candidate(self.root, self.state, pending["transaction_id"])
+        self.assertTrue(Path(pending["candidate_path"]).is_file())
+        self.assertEqual(json.loads(self.state.read_text())["stage"], "source_qualified")
+
+        recovered = release.recover_candidate_transaction(self.root, self.state)
+
+        self.assertEqual(recovered["stage"], "candidate_ready")
+        self.assertFalse(Path(pending["pending_path"]).exists())
+
+    def test_recover_candidate_transaction_rejects_transaction_and_generation_mismatch(self):
+        self.qualify()
+        pending = release.begin_candidate(self.root, self.state, self.version, self._candidate_artifacts())
+        for transaction_id in ("wrong", pending["transaction_id"]):
+            value = json.loads(Path(pending["pending_path"]).read_text())
+            if transaction_id == "wrong":
+                with self.assertRaisesRegex(ValueError, "transaction"):
+                    release.commit_candidate(self.root, self.state, transaction_id)
+            else:
+                value["generation"] += 1
+                Path(pending["pending_path"]).write_text(json.dumps(value))
+                with self.assertRaisesRegex(ValueError, "generation"):
+                    release.recover_candidate_transaction(self.root, self.state)
+        self.assertEqual(json.loads(self.state.read_text())["stage"], "source_qualified")
+
+    def test_old_candidate_child_is_never_overwritten(self):
+        self.qualify()
+        pending = release.begin_candidate(self.root, self.state, self.version, self._candidate_artifacts())
+        child = Path(pending["candidate_path"])
+        child.parent.mkdir(parents=True, exist_ok=True)
+        child.write_text(json.dumps({"old": True}))
+        before = child.read_bytes()
+
+        with self.assertRaisesRegex(ValueError, "candidate|候选"):
+            release.commit_candidate(self.root, self.state, pending["transaction_id"])
+
+        self.assertEqual(child.read_bytes(), before)
+        self.assertEqual(json.loads(self.state.read_text())["stage"], "source_qualified")
+
+    def test_candidate_atomic_pending_write_failure_leaves_no_pending_or_state_change(self):
+        self.qualify()
+        before = self.state.read_bytes()
+        with mock.patch.object(release.release_anchor, "_create_no_replace", side_effect=OSError("write failed")):
+            with self.assertRaisesRegex(OSError, "write failed"):
+                release.begin_candidate(self.root, self.state, self.version, self._candidate_artifacts())
+        self.assertEqual(self.state.read_bytes(), before)
+        self.assertFalse(list(self.state.parent.glob("*.pending.json")))
+
+    def test_validate_candidate_rejects_artifact_drift_and_manifest_zip_raw_mismatch(self):
+        self.qualify()
+        pending = release.begin_candidate(self.root, self.state, self.version, self._candidate_artifacts())
+        release.commit_candidate(self.root, self.state, pending["transaction_id"])
+        self.archive.write_bytes(b"changed archive bytes")
+
+        with self.assertRaisesRegex(ValueError, "漂移|OTA|ZIP|artifact"):
+            release.validate_candidate(self.root, json.loads(self.state.read_text()))
+
+    def test_make_candidate_rejects_intermediate_symlink_inside_release_root(self):
+        self.qualify()
+        link = self.root / "linked-build"
+        link.symlink_to(self.root / "build", target_is_directory=True)
+        self.addCleanup(link.unlink, missing_ok=True)
+
+        with self.assertRaisesRegex(ValueError, "symlink|软链接|路径"):
+            release.make_candidate(self.root, self.state, self.version,
+                                   link / "Skyrocket.app", self.dmg, self.archive, self.ota)
+
+        state = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertEqual(state["stage"], "source_qualified")
+        self.assertEqual(state["artifacts"], {})
+
+    def test_make_candidate_rejects_zip_drift_before_locked_commit(self):
+        qualified = self.qualify()
+        original = release._cas_transition  # discipline-ok(R5): 注入锁外预检后产物变化以验证提交边界
+
+        def drift_then_commit(*args, **kwargs):
+            self.archive.write_bytes(b"changed after preflight")
+            return original(*args, **kwargs)
+
+        with mock.patch.object(release, "_cas_transition", side_effect=drift_then_commit):
+            with self.assertRaisesRegex(ValueError, "OTA 清单未绑定|漂移|OTA manifest|artifact"):
+                release.make_candidate(self.root, self.state, self.version, self.app, self.dmg,
+                                       self.archive, self.ota)
+
+        current = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertEqual(current["stage"], "source_qualified")
+        self.assertEqual(current["generation"], qualified["generation"])
+        self.assertEqual(current["artifacts"], {})
+
+    def test_make_candidate_commits_artifacts_and_stage_in_one_cas_write(self):
+        self.qualify()
+        writes = []
+        original = release.release_anchor.write_atomic
+
+        def record_write(path, value):
+            writes.append(copy.deepcopy(value))
+            return original(path, value)
+
+        with mock.patch.object(release.release_anchor, "write_atomic", side_effect=record_write):
+            candidate = release.make_candidate(self.root, self.state, self.version, self.app, self.dmg,
+                                               self.archive, self.ota)
+
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(writes[0]["stage"], "candidate_ready")
+        self.assertEqual(writes[0]["generation"], 2)
+        self.assertEqual(candidate["artifacts"], writes[0]["artifacts"])
+
+    def test_begin_publish_commits_observations_and_stage_in_one_cas_write(self):
+        state = self.candidate()
+        record = self.record()
+        receipt = self.root / "build/candidate-freeze-receipt.json"
+        receipt.write_text("fixture", encoding="utf-8")
+        quality_ref, frozen_ref = release.reference(record), release.reference(receipt)
+        state["observations"].update(candidate_quality=quality_ref, candidate_frozen=frozen_ref)
+        release.release_anchor.write_atomic(self.state, state)
+        writes = []
+        original = release.release_anchor.write_atomic
+        with mock.patch.object(release, "candidate_evidence", return_value=(quality_ref, frozen_ref)), \
+                mock.patch.object(release, "quality", return_value={}), \
+                mock.patch.object(release.release_anchor, "write_atomic",
+                                   side_effect=lambda path, value: (writes.append(copy.deepcopy(value)),
+                                                                    original(path, value))[1]):
+            published = release.begin_publish(self.root, self.state, record)
+
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(writes[0]["stage"], "released_pending_acceptance")
+        self.assertEqual(writes[0]["generation"], state["generation"] + 1)
+        self.assertEqual(published["observations"]["publish_quality"], quality_ref)
+        self.assertEqual(published["observations"]["publish_manifest"],
+                         release.reference(record.with_suffix(".manifest.json")))
+
+    def test_finish_commits_observations_and_stage_under_state_lock(self):
+        self.candidate()
+        record = self.record()
+        with mock.patch.object(release.evidence, "verify_release_candidate", return_value=[]):
+            pending = self.begin_bound_candidate(record)
+        complete = self.record(complete=True)
+        complete_value = json.loads(complete.read_text())
+        complete_value["artifact_fingerprint"] = {"source": pending["source"]["gate_fingerprint"]}
+        complete.write_text(json.dumps(complete_value))
+        readback = self.root / "build/readback.json"
+        readback.write_text(json.dumps(self.acceptance_value(pending)))
+        walkthrough = self.walkthrough(pending)
+        lock_calls = []
+        original_flock = release.fcntl.flock
+        with mock.patch.object(release.fcntl, "flock",
+                               side_effect=lambda lock, operation: (lock_calls.append(operation),
+                                                                    original_flock(lock, operation))[1]):
+            finished = release.finish(self.root, self.state, complete, readback, walkthrough)
+
+        self.assertEqual(finished["stage"], "complete")
+        self.assertIn(release.fcntl.LOCK_EX, lock_calls)
+        self.assertEqual(finished["generation"], pending["generation"] + 1)
+
+    def test_legacy_finish_does_not_forge_generation(self):
+        self.candidate()
+        record = self.record()
+        with mock.patch.object(release.evidence, "verify_release_candidate", return_value=[]):
+            pending = self.begin_bound_candidate(record)
+        complete = self.record(complete=True)
+        complete_value = json.loads(complete.read_text())
+        complete_value["artifact_fingerprint"] = {"source": pending["source"]["gate_fingerprint"]}
+        complete.write_text(json.dumps(complete_value))
+        readback = self.root / "build/readback.json"
+        readback.write_text(json.dumps(self.acceptance_value(pending)))
+        walkthrough = self.walkthrough(pending)
+        legacy = copy.deepcopy(pending)
+        for field in ("anchor_id", "anchor_path", "anchor_digest", "generation"):
+            legacy.pop(field, None)
+        self.state.write_text(json.dumps(legacy))
+
+        with self.assertRaises(ValueError):
+            release.finish(self.root, self.state, complete, readback, walkthrough)
+
+        self.assertNotIn("generation", json.loads(self.state.read_text()))
+
+    def test_prepare_source_qualifies_precreated_source_open_state(self):
+        self.state.unlink()
+        release.init_state(self.root, self.state, self.version)
+        with mock.patch.object(release.gate_stamp, "check", return_value=(True, "fixture")), \
+                mock.patch.object(release, "check_coverage"), \
+                mock.patch.object(release.public_docs_check, "problems", return_value=[]):
+            prepared = release.prepare_source(self.root, self.state, self.version,
+                                              self.public_snapshot_receipt())
+        self.assertEqual(prepared["stage"], "source_qualified")
+        self.assertEqual(len(prepared["history"]), 1)
+
     def test_prepare_source_resumes_matching_qualified_state(self):
-        """候选构建重试不应在已资格化的同源状态上重复初始化。"""
         self.qualify()
         resumed = release.prepare_source(self.root, self.state, self.version)
         self.assertEqual(resumed["stage"], "source_qualified")
         self.assertEqual(len(resumed["history"]), 1)
 
     def test_prepare_source_creates_and_qualifies_missing_state(self):
+        receipt = self.public_snapshot_receipt()
         self.state.unlink()
         with mock.patch.object(release.gate_stamp, "check", return_value=(True, "fixture")), \
                 mock.patch.object(release, "check_coverage"), \
                 mock.patch.object(release.public_docs_check, "problems", return_value=[]):
-            prepared = release.prepare_source(self.root, self.state, self.version)
+            prepared = release.prepare_source(self.root, self.state, self.version, receipt)
+        self.assertEqual(prepared["stage"], "source_qualified")
+        self.assertEqual(len(prepared["history"]), 1)
+
+    def test_prepare_source_qualifies_newly_initialized_source_open_state(self):
+        self.state.unlink()
+        release.init_state(self.root, self.state, self.version)
+        with mock.patch.object(release.gate_stamp, "check", return_value=(True, "fixture")), \
+                mock.patch.object(release, "check_coverage"), \
+                mock.patch.object(release.public_docs_check, "problems", return_value=[]):
+            prepared = release.prepare_source(self.root, self.state, self.version,
+                                              self.public_snapshot_receipt())
         self.assertEqual(prepared["stage"], "source_qualified")
         self.assertEqual(len(prepared["history"]), 1)
 
     def test_prepare_source_rejects_drift_version_and_nonqualified_stages(self):
-        with self.assertRaisesRegex(ValueError, "source_qualified"):
-            release.prepare_source(self.root, self.state, self.version)
         self.qualify()
         with self.assertRaisesRegex(ValueError, "版本"):
             release.prepare_source(self.root, self.state, "other-version")
@@ -206,7 +1218,7 @@ class ReleaseStateCase(SFCase):
             release.prepare_source(self.root, self.state, self.version)
         (self.root / "README.md").write_bytes(original)
         state_value = json.loads(self.state.read_text())
-        for stage in ("source_open", "candidate_ready", "released_pending_acceptance", "complete"):
+        for stage in ("candidate_ready", "released_pending_acceptance", "complete"):
             state_value["stage"] = stage
             self.state.write_text(json.dumps(state_value))
             with self.assertRaisesRegex(ValueError, "source_qualified"):
@@ -231,7 +1243,7 @@ class ReleaseStateCase(SFCase):
                 mock.patch.object(release, "check_coverage", side_effect=mutate), \
                 mock.patch.object(release.public_docs_check, "problems", return_value=[]), \
                 self.assertRaisesRegex(ValueError, "检查期间"):
-            release.qualify_source(self.root, self.state)
+            release.qualify_source(self.root, self.state, self.public_snapshot_receipt())
         self.assertEqual(json.loads(self.state.read_text())["stage"], "source_open")
 
     def test_changes_invalidate_source_even_while_already_dirty(self):
@@ -252,19 +1264,19 @@ class ReleaseStateCase(SFCase):
                                    self.archive, self.ota)
         with mock.patch.object(release.gate_stamp, "check", return_value=(False, "missing")), \
                 self.assertRaisesRegex(ValueError, "完整回归"):
-            release.qualify_source(self.root, self.state)
+            release.qualify_source(self.root, self.state, self.public_snapshot_receipt())
         self.assertEqual(release.validate(self.root, self.state)["stage"], "source_open")
 
     def test_provenance_and_docs_failure_do_not_advance(self):
         with mock.patch.object(release.gate_stamp, "check", return_value=(True, "fixture")), \
                 mock.patch.object(release, "check_coverage", side_effect=subprocess.CalledProcessError(1, "fixture")), \
                 self.assertRaises(subprocess.CalledProcessError):
-            release.qualify_source(self.root, self.state)
+            release.qualify_source(self.root, self.state, self.public_snapshot_receipt())
         with mock.patch.object(release.gate_stamp, "check", return_value=(True, "fixture")), \
                 mock.patch.object(release, "check_coverage"), \
                 mock.patch.object(release.public_docs_check, "problems", return_value=["stale"]), \
                 self.assertRaisesRegex(ValueError, "公开资料"):
-            release.qualify_source(self.root, self.state)
+            release.qualify_source(self.root, self.state, self.public_snapshot_receipt())
         self.assertEqual(release.validate(self.root, self.state)["stage"], "source_open")
 
     def test_candidate_hashes_directory_content_permissions_and_files(self):
@@ -324,7 +1336,7 @@ class ReleaseStateCase(SFCase):
         alternate_record = self.root / "build/alternate-quality.json"
         alternate_record.write_text("alternate quality", encoding="utf-8")
         state_value["observations"]["candidate_quality"] = release.reference(alternate_record)
-        release.evidence.atomic_json(self.state, state_value)
+        release.release_anchor.write_atomic(self.state, state_value)
         with mock.patch.object(release, "quality", return_value=record), \
                 mock.patch.object(release.evidence, "release_timeline", return_value=timeline), \
                 self.assertRaisesRegex(ValueError, "尚未绑定"):
@@ -718,7 +1730,8 @@ class ReleaseStateCase(SFCase):
 
     def test_cli_dispatches_guarded_actions_without_generic_stage_setter(self):
         common = ["--root", str(self.root), "--state", str(self.state)]
-        operations = [("init", "init_state", ["--version", self.version]),
+        operations = [
+                      ("init", "init_state", ["--version", self.version]),
                       ("qualify-source", "qualify_source", []),
                       ("prepare-source", "prepare_source", ["--version", self.version]),
                       ("candidate", "make_candidate", ["--version", self.version, "--app", str(self.app),
@@ -759,3 +1772,90 @@ class ReleaseStateCase(SFCase):
         readback.write_text("{}")
         delivery.write_text("{}")
         self.assertEqual(len(release.report(self.root, self.state, readback=readback, delivery=delivery)["blockers"]), 2)
+
+    def test_validate_frozen_and_ota_preflight_reject_state_and_binding_errors(self):
+        ready = self.candidate()
+        for stage in ("source_open", "source_qualified"):
+            value = copy.deepcopy(ready)
+            value["stage"] = stage
+            self.state.write_text(json.dumps(value))
+            with self.subTest(stage=stage), self.assertRaises(ValueError):
+                release.validate_frozen(self.root, self.state)
+        self.state.write_text(json.dumps(ready))
+        with self.assertRaisesRegex(ValueError, "OTA ZIP"):
+            release.ota_preflight(self.root, self.state, self.ota, self.dmg)
+        with self.assertRaisesRegex(ValueError, "OTA manifest"):
+            release.ota_preflight(self.root, self.state, self.dmg, self.archive)
+        bad = json.loads(self.ota.read_text())
+        bad["version"] = "8.8.8"
+        bad["archive"] = {"sha256": release.evidence.sha256_file(self.archive),
+                           "size": self.archive.stat().st_size}
+        self.ota.write_text(json.dumps(bad))
+        self.state.write_text(json.dumps(ready))
+        candidate = {"artifacts": ready["candidate_identity"]["artifacts"]}
+        with mock.patch.object(release, "validate_frozen", return_value=ready), \
+                mock.patch.object(release.release_anchor, "validate_frozen_candidate", return_value=candidate):
+            with self.assertRaisesRegex(ValueError, "版本"):
+                release.ota_preflight(self.root, self.state, self.ota, self.archive)
+
+    def test_candidate_input_rejects_wrong_types_and_candidate_state_helper_rejects_non_ready(self):
+        self.qualify()
+        artifacts = self._candidate_artifacts()
+        for role in ("app", "dmg", "zip", "ota_manifest"):
+            broken = dict(artifacts)
+            broken[role] = self.archive if role == "app" else self.app
+            with self.subTest(role=role), self.assertRaisesRegex(ValueError, "类型错误"):
+                release.begin_candidate(self.root, self.state, self.version, broken)
+        with self.assertRaisesRegex(ValueError, "candidate state"):
+            release.validate_candidate(self.root, json.loads(self.state.read_text()))
+        with self.assertRaisesRegex(ValueError, "版本"):
+            release.begin_candidate(self.root, self.state, "8.8.8", artifacts)
+
+    def test_candidate_transaction_validation_rejects_bad_status_paths_and_payload(self):
+        self.qualify()
+        pending = release.begin_candidate(self.root, self.state, self.version, self._candidate_artifacts())
+        pending_path = Path(pending["pending_path"])
+        for mutation, message in (
+                ({"status": "done"}, "status"),
+                ({"transaction_id": "other"}, "transaction"),
+                ({"pending_path": str(self.root / "other.pending.json")}, "path"),
+                ({"candidate": {}}, "payload"),
+        ):
+            value = json.loads(pending_path.read_text())
+            value.update(mutation)
+            pending_path.write_text(json.dumps(value))
+            with self.subTest(mutation=mutation), self.assertRaisesRegex(ValueError, message):
+                release.commit_candidate(self.root, self.state, pending["transaction_id"])
+            pending_path.write_text(json.dumps(pending))
+
+    def test_report_and_complete_state_boundary_handlers_record_blockers(self):
+        value = json.loads(self.state.read_text())
+        value["stage"] = "complete"
+        value["observations"] = {}
+        self.state.write_text(json.dumps(value))
+        result = release.report(self.root, self.state)
+        self.assertFalse(result["complete"])
+        self.assertTrue(any("完成状态缺少已绑定证据" in item for item in result["blockers"]))
+        with self.assertRaisesRegex(ValueError, "完成状态缺少已绑定证据"):
+            release._bound_complete_observation(value, "readback", None)  # discipline-ok(R5): 直接测试完成态证据绑定边界
+
+    def test_public_snapshot_receipt_rejects_git_policy_environment_and_time_edges(self):
+        state = release.validate(self.root, self.state, "source_open")
+        receipt = self.public_snapshot_receipt()
+        base = json.loads(receipt.read_text())
+        cases = (
+            ({"snapshot_tree_token": "b" * 40}, "快照.*树"),
+            ({"environment": {"required": {}, "scrubbed": [], "git_prefix_excluded": True, "forwarded": {}}}, "环境"),
+            ({"started_at": "not-time"}, "时间"),
+            ({"ended_at": "2026-11-27T00:00:00"}, "时间"),
+        )
+        for mutation, message in cases:
+            value = copy.deepcopy(base)
+            value.update(mutation)
+            receipt.write_text(json.dumps(value))
+            with self.subTest(mutation=mutation), self.assertRaisesRegex(ValueError, message):
+                release._public_snapshot_receipt(self.root, state, self.state, receipt)  # discipline-ok(R5): 直接测试公开快照回执校验边界
+        receipt.write_text(json.dumps(base))
+        with mock.patch.object(release.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "git")), \
+                self.assertRaisesRegex(ValueError, "快照目录"):
+            release._public_snapshot_receipt(self.root, state, self.state, receipt)  # discipline-ok(R5): 直接测试公开快照目录错误边界

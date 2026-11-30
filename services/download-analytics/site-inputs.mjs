@@ -110,7 +110,8 @@ export function cleanBuildEnv(env) {
 
 // 线上首页引用的素材地址形如 /assets/名字?v=内容哈希前十位；与本地构建的哈希对账。
 // 戳后面不许再跟十六进制字符：更长的串不是本构建写出的戳，不能截前十位冒充。
-const ASSET_REFERENCE = /\/assets\/([A-Za-z0-9._-]+)\?v=([0-9a-f]{10})(?![0-9a-f])/g;
+const ASSET_REFERENCE = /\/assets\/([A-Za-z0-9._-]+)\?v=([0-9a-f]{10})(?=["'\s,>)])/g;
+const ASSET_MENTION = /\/assets\/([A-Za-z0-9._-]+)\?v=([^"'\s,>)]*)/g;
 
 export function liveAssetStamps(html) {
   const stamps = new Map();
@@ -120,21 +121,29 @@ export function liveAssetStamps(html) {
 
 export function assetDrift(localHashes, liveHtml) {
   const live = new Map();
-  for (const match of String(liveHtml).matchAll(ASSET_REFERENCE)) {
+  const mentioned = new Set();
+  const invalidMentioned = new Set();
+  const source = String(liveHtml);
+  for (const match of source.matchAll(ASSET_MENTION)) {
+    mentioned.add(match[1]);
+    if (!/^[0-9a-f]{10}$/.test(match[2])) invalidMentioned.add(match[1]);
+  }
+  for (const match of source.matchAll(ASSET_REFERENCE)) {
     if (!live.has(match[1])) live.set(match[1], new Set());
     live.get(match[1]).add(match[2]);
   }
   const changed = [];
-  const onlyLive = [];
-  const notYetLive = [];
+  const onlyLive = [...mentioned].filter(name => !Object.hasOwn(localHashes, name));
   for (const [name, stamps] of live) {
-    if (!Object.hasOwn(localHashes, name)) onlyLive.push(name);
+    if (!Object.hasOwn(localHashes, name)) continue;
     // 同一素材在页面上带了两个不同的戳，本身就是不一致；只看最后一个会把漂移藏起来。
     else if (stamps.size !== 1 || !stamps.has(localHashes[name])) changed.push(name);
   }
-  // 样式表已内联进页面，landing.css 只为旧页面缓存而发布，页面不再引用它。
-  for (const name of Object.keys(localHashes)) if (!live.has(name) && name !== "landing.css") notYetLive.push(name);
-  return { changed: changed.sort(), onlyLive: onlyLive.sort(), notYetLive: notYetLive.sort() };
+  // 首页是版本化素材的唯一当前引用清单：public/assets 同时保留旧页面缓存和预置素材，
+  // 不能因为未引用文件仍在本地就误报“尚未上线”。只有页面确实写了素材地址、
+  // 但地址的版本戳不合规而无法安全对拍时，才拒绝把它静默当成旧素材。
+  const notYetLive = [...invalidMentioned].filter(name => Object.hasOwn(localHashes, name)).sort();
+  return { changed: changed.sort(), onlyLive: onlyLive.sort(), notYetLive };
 }
 
 export function syncVerdict({ drift, stamped, fingerprint, dirty = [], pageStamp, legacyStamp }) {
@@ -249,6 +258,12 @@ export function journalVerdict(events, liveDeploymentId) {
     return { state: "changed-outside-ship", text: `production is ${liveDeploymentId}, but the last recorded ship ended at ${last.deployment_id} (a release-chain or manual deploy)`, blocking: false };
   }
   return { state: "ok", text: "the last recorded deploy finished", blocking: false };
+}
+
+// reconcile 与 status 必须用同一份真实线上 deployment ID 判定 pending 日志；传 null 只能得到“未核验”，
+// 会让已经切换的生产部署永远无法收口。
+export function reconciliationState(events, liveDeploymentId) {
+  return journalVerdict(events, liveDeploymentId);
 }
 
 // 读回的 ETag 缓存命中：URL 里已经带内容指纹，缓存里的哈希必须与它一致，且要有可用的 ETag，

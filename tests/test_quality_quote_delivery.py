@@ -1890,8 +1890,15 @@ class QuoteDeliveryTests(SFCase):
         self.assertFalse(sf_quote.quote_is_current(sf_quote.QuoteData({"price": "101"}), NOW))
 
     def test_stale_and_future_quotes_are_not_trusted(self):
-        for stamp in ("20251014100000", "20261014100101", "20261014095000", "bad"):
+        for stamp in ("20251014100000", "20261014100100", "20261014100101", "20261014095000", "bad"):
             self.assertFalse(sf_quote.quote_is_current(sf_quote.QuoteData({}, stamp), NOW), stamp)
+
+    def test_a_share_after_market_accepts_same_day_past_quote_but_rejects_future_quote(self):
+        after_market = NOW.replace(hour=16, minute=0)
+        same_day_close = sf_quote.QuoteData({}, "20261014150000", source_code="sh600519")
+        future_quote = sf_quote.QuoteData({}, "20261014160100", source_code="sh600519")
+        self.assertTrue(sf_quote.quote_is_current(same_day_close, after_market))
+        self.assertFalse(sf_quote.quote_is_current(future_quote, after_market))
 
     def test_weekend_and_preopen_use_last_trading_day(self):
         quote = sf_quote.QuoteData({}, "20261016150000")

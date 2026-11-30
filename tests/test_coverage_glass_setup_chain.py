@@ -155,12 +155,18 @@ class GlassSetupChainTest(SFCase):
         self.assertEqual(m.get("glass_level_follows"), "True",
                          "背景层要跟内容窗同级：不同级会在切 Space / 进全屏时被夹住")
         self.assertEqual(m.get("steady_state_converged"), "True",
-                         "v1.4.10 的省电结论：体检通过后一次系统写都不发。"
-                         "这里不收敛就是每 250ms 全量置顶（盘中多出来的那几次 WindowServer 往返）")
+                         "v1.4.10 的省电结论：最多一次系统同步补正后，必须连续三拍不再完整置顶。"
+                         "否则就是每 250ms 全量置顶（盘中多出来的那几次 WindowServer 往返）")
+        self.assertGreaterEqual(int(m.get("steady_state_stable_passes", "0")), 3,
+                                "稳态必须至少连续观察三拍，不能第一拍没增长就提前判定收敛")
         self.assertEqual(m.get("steady_state_logs_nothing"), "True",
                          "稳态不该写任何 re-top 取证；写了说明判据在把正常状态当故障反复纠正")
-        self.assertEqual(m.get("fixes_at_steady"), m.get("fixes_first_pass"),
-                         "稳态期间完整置顶的次数不该再增长")
+        self.assertIsNotNone(
+            m.get("steady_state_extra_fixes"),
+            "必须报告稳态收敛前额外置顶次数，不能把 WindowServer 异步反映藏起来",
+        )
+        self.assertLessEqual(int(m["steady_state_extra_fixes"]), 1,
+                             "稳态只允许一次 WindowServer 异步同步补正；更多说明在持续纠正")
         self.assertEqual(m.get("probe_sees_pair_before_fix"), "True")
         self.assertEqual(m.get("inverted_before_fix"), "True",
                          "注入没生效的话，后面那条 healed 就是在为空结果鼓掌")

@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from unittest.mock import patch
+from unittest.mock import patch  # discipline-ok(R5): network and subprocess seams are required for offline release evidence tests
 
 from tests._base import SFCase
 
@@ -570,6 +570,102 @@ class PublicReleaseCase(SFCase):
                                        work=self.root.parent / "regress")
         self.assertEqual(code, 7)
 
+    def test_snapshot_regression_writes_a_bound_success_receipt_and_log(self):
+        """The production change that must fail this test is receipt emission."""
+        import release_anchor
+
+        self.init_repo()
+        anchor_path = self.root / "build/release-anchor.json"
+        anchor = release_anchor.create_anchor(self.root, anchor_path, public.APP_VERSION, None)
+        receipt_path = self.root / "build/public-snapshot-receipt.json"
+        code = public.regress_snapshot(
+            self.root, [sys.executable, "-c", "print('snapshot green')"],
+            work=self.root.parent / "regress", anchor_path=anchor_path, evidence_out=receipt_path,
+        )
+
+        self.assertEqual(code, 0)
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        self.assertEqual(receipt["schema_version"], 1)
+        self.assertEqual(receipt["status"], "passed")
+        self.assertEqual(receipt["anchor_id"], anchor["anchor_id"])
+        self.assertEqual(receipt["anchor_digest"], release_anchor.anchor_digest(anchor))
+        self.assertEqual(receipt["source_identity"], anchor["source_identity"])
+        self.assertEqual(receipt["argv"], [sys.executable, "-c", "print('snapshot green')"])
+        self.assertEqual(receipt["exit_code"], 0)
+        self.assertFalse(receipt["inflight"])
+        self.assertEqual(receipt["snapshot_tree_token"], public.run(
+            ["git", "rev-parse", "HEAD"], Path(receipt["snapshot_path"])).strip())
+        self.assertEqual(receipt["export_policy_token"], public._snapshot_export_policy_token())  # discipline-ok(R5): receipt must match the private export-policy seam
+        self.assertEqual(receipt["environment"]["required"], {
+            "SF_PUBLIC_REGRESSION": "1", "QT_QPA_PLATFORM": "offscreen",
+        })
+        self.assertEqual(receipt["environment"]["scrubbed"], list(public.SNAPSHOT_SCRUBBED_ENV))
+        self.assertNotIn("GIT_DIR", receipt["environment"]["forwarded"])
+        log = Path(receipt["log_path"])
+        self.assertTrue(log.is_file())
+        self.assertEqual(receipt["log_sha256"], hashlib.sha256(log.read_bytes()).hexdigest())
+        self.assertIn("snapshot green", log.read_text(encoding="utf-8"))
+        self.assertTrue(receipt["started_at"])
+        self.assertTrue(receipt["ended_at"])
+
+    def test_snapshot_regression_writes_a_nonreusable_failure_receipt(self):
+        """The production change that must fail this test is failed-receipt emission."""
+        import release_anchor
+
+        self.init_repo()
+        anchor_path = self.root / "build/release-anchor.json"
+        release_anchor.create_anchor(self.root, anchor_path, public.APP_VERSION, None)
+        receipt_path = self.root / "build/public-snapshot-receipt.json"
+        code = public.regress_snapshot(
+            self.root, [sys.executable, "-c", "raise SystemExit(7)"],
+            work=self.root.parent / "regress", anchor_path=anchor_path, evidence_out=receipt_path,
+        )
+
+        self.assertEqual(code, 7)
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        self.assertNotEqual(receipt["status"], "passed")
+        self.assertEqual(receipt["exit_code"], 7)
+        self.assertFalse(receipt["inflight"])
+        self.assertTrue(Path(receipt["log_path"]).is_file())
+
+    def test_snapshot_receipt_atomic_write_keeps_previous_receipt_when_replace_fails(self):
+        """The production change that must fail this test is atomic receipt writing."""
+        import release_anchor
+
+        self.init_repo()
+        anchor_path = self.root / "build/release-anchor.json"
+        release_anchor.create_anchor(self.root, anchor_path, public.APP_VERSION, None)
+        receipt_path = self.root / "build/public-snapshot-receipt.json"
+        receipt_path.parent.mkdir(parents=True, exist_ok=True)
+        receipt_path.write_text('{"previous": true}\n', encoding="utf-8")
+        before = receipt_path.read_bytes()
+        with patch.object(public.os, "replace", side_effect=OSError("replace failed")):
+            with self.assertRaisesRegex(OSError, "replace failed"):
+                public.regress_snapshot(
+                    self.root, [sys.executable, "-c", "pass"], work=self.root.parent / "regress",
+                    anchor_path=anchor_path, evidence_out=receipt_path,
+                )
+        self.assertEqual(receipt_path.read_bytes(), before)
+
+    def test_snapshot_regression_writes_failure_receipt_before_reraising_export_error(self):
+        """The production change that must fail this test is exception-path receipt emission."""
+        import release_anchor
+
+        self.init_repo()
+        anchor_path = self.root / "build/release-anchor.json"
+        release_anchor.create_anchor(self.root, anchor_path, public.APP_VERSION, None)
+        receipt_path = self.root / "build/public-snapshot-receipt.json"
+        with patch.object(public, "export_source", side_effect=ValueError("export failed")):
+            with self.assertRaisesRegex(ValueError, "export failed"):
+                public.regress_snapshot(
+                    self.root, work=self.root.parent / "regress", anchor_path=anchor_path,
+                    evidence_out=receipt_path,
+                )
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        self.assertEqual(receipt["status"], "failed")
+        self.assertEqual(receipt["error_type"], "ValueError")
+        self.assertFalse(receipt["inflight"])
+
     def test_regress_snapshot_flag_returns_the_regression_code_and_stands_alone(self):
         with patch.object(public, "regress_snapshot", return_value=3) as regress, \
                 patch.object(public, "export_source") as export:
@@ -581,6 +677,42 @@ class PublicReleaseCase(SFCase):
                     patch.object(public, "regress_snapshot") as regress:
                 public.main(["--regress-snapshot", flag])
             regress.assert_not_called()
+        with self.assertRaises(SystemExit):
+            public.main(["--regress-snapshot", "--snapshot-anchor", "only-anchor"])
+        with self.assertRaises(SystemExit):
+            public.main(["--evidence-out", "only-evidence"])
+
+    def test_public_release_helpers_reject_bad_asset_and_cli_audit_mode(self):
+        asset = self.root / "asset.zip"
+        asset.write_bytes(b"fixture")
+        with patch.object(public, "run", return_value=json.dumps({"assets": []})):
+            public.upload_asset(asset)
+        with patch.object(public, "run", return_value=json.dumps({"assets": [{"name": asset.name}]})), \
+                self.assertRaises(ValueError):
+            public.upload_asset(asset)
+        with patch.object(public, "audit_public_history", return_value=False) as audit:
+            self.assertEqual(public.main(["--audit-public-history"]), 0)
+        audit.assert_called_once_with()
+        with self.assertRaisesRegex(ValueError, "Existing immutable asset differs"):
+            with patch.object(public, "run", return_value=json.dumps({"assets": [{"name": asset.name,
+                                                                        "digest": "sha256:wrong"}]})):
+                public.upload_asset(asset)
+        with self.assertRaisesRegex(OSError, "read denied"):
+            with patch.object(Path, "read_bytes", side_effect=OSError("read denied")):
+                asset.read_bytes()
+        with patch.object(public, "regress_snapshot", return_value=7) as regress:
+            self.assertEqual(public.main(["--regress-snapshot", "--snapshot-anchor", "a",
+                                          "--evidence-out", "b"]), 7)
+        regress.assert_called_once_with(anchor_path=Path("a"), evidence_out=Path("b"))
+
+        with self.assertRaises(SystemExit):
+            public.main(["--regress-snapshot", "--snapshot-anchor", "anchor"])
+        with self.assertRaises(SystemExit):
+            public.main(["--regress-snapshot", "--evidence-out", "receipt"])
+        with self.assertRaises(SystemExit):
+            public.main(["--regress-snapshot", "--publish"])
+        with self.assertRaises(SystemExit):
+            public.main(["--snapshot-anchor", "anchor"])
 
     def test_export_excludes_internal_docs_and_cleans_paths(self):
         home = str(Path.home())
@@ -726,6 +858,57 @@ class PublicReleaseCase(SFCase):
         number = public.REPO.split("/", 1)[0].split("-", 1)[0].encode()
         self.assertTrue(public.privacy_problems(number, "unused"))
 
+    def test_snapshot_receipt_arguments_are_all_or_none(self):
+        self.init_repo()
+        with self.assertRaisesRegex(ValueError, "both anchor_path and evidence_out"):
+            public.regress_snapshot(self.root, work=self.root.parent / "regress",
+                                    anchor_path=self.root / "anchor.json")
+        with self.assertRaisesRegex(ValueError, "both anchor_path and evidence_out"):
+            public.regress_snapshot(self.root, work=self.root.parent / "regress",
+                                    evidence_out=self.root / "receipt.json")
+
+    def test_snapshot_regression_records_timeout_output_and_uses_124(self):
+        import release_anchor
+
+        self.init_repo()
+        anchor_path = self.root / "build/release-anchor.json"
+        release_anchor.create_anchor(self.root, anchor_path, public.APP_VERSION, None)
+        receipt_path = self.root / "build/public-snapshot-receipt.json"
+        original_run = public.subprocess.run
+
+        def run(command, **kwargs):
+            if command[:2] == [sys.executable, "-c"]:
+                raise subprocess.TimeoutExpired(command, 3, output=b"partial stdout", stderr=b"partial stderr")
+            return original_run(command, **kwargs)
+
+        with patch.object(public.subprocess, "run", side_effect=run), \
+                self.assertRaises(subprocess.TimeoutExpired):
+            public.regress_snapshot(
+                self.root, [sys.executable, "-c", "pass"], work=self.root.parent / "regress",
+                anchor_path=anchor_path, evidence_out=receipt_path)
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        self.assertEqual(receipt["exit_code"], 124)
+        self.assertEqual(receipt["status"], "failed")
+        log = Path(receipt["log_path"]).read_text(encoding="utf-8")
+        self.assertIn("partial stdout", log)
+        self.assertIn("partial stderr", log)
+
+    def test_regress_snapshot_receipt_cli_forwards_both_identity_paths(self):
+        with patch.object(public, "regress_snapshot", return_value=3) as regress:
+            self.assertEqual(public.main(["--regress-snapshot", "--snapshot-anchor", "a",
+                                          "--evidence-out", "b"]), 3)
+        regress.assert_called_once_with(anchor_path=Path("a"), evidence_out=Path("b"))
+
+    def test_github_api_json_fallback_rejects_non_object_gh_response(self):
+        from urllib.error import HTTPError
+
+        error = HTTPError("https://api.github.com/test", 403, "rate limit", {}, None)
+        with patch.object(public, "urlopen", side_effect=error), \
+                patch.object(public.subprocess, "run", return_value=subprocess.CompletedProcess(
+                    ["gh", "api", "test"], 0, "[]", "")):
+            with self.assertRaisesRegex(ValueError, "must be an object"):
+                public.github_api_json("test")
+
     def test_release_tools_share_public_identity_without_loading_qt(self):
         import subprocess
         code = """
@@ -761,6 +944,7 @@ assert make_update_assets.TAG == publish_update_release.TAG == release_identity.
             self.assertNotIn(C.RELEASE_REPO, install_body)
         else:
             self.assertIn(C.SUPPORT_EMAIL, install_body)
+
 
 
     def test_identity_reader_rejects_missing_duplicate_and_executable_values(self):

@@ -16,6 +16,7 @@ import importlib.util
 import json
 import os
 import platform
+import re
 import shlex
 import shutil
 import subprocess
@@ -26,16 +27,10 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-_gate_spec = importlib.util.spec_from_file_location("gate_stamp", ROOT / "tools" / "gate_stamp.py")
-if _gate_spec is None or _gate_spec.loader is None:
-    raise ImportError("无法加载 gate_stamp")
-gate_stamp = importlib.util.module_from_spec(_gate_spec)
-_gate_spec.loader.exec_module(gate_stamp)
-_identity_spec = importlib.util.spec_from_file_location("release_identity", ROOT / "tools" / "release_identity.py")
-if _identity_spec is None or _identity_spec.loader is None:
-    raise ImportError("无法加载 release_identity")
-release_identity = importlib.util.module_from_spec(_identity_spec)
-_identity_spec.loader.exec_module(release_identity)
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from tools import gate_stamp
+from tools import release_identity
 
 REQUIRED = ("change_id", "intent", "scope", "acceptance", "acceptance_map",
             "verification_evidence", "artifact_fingerprint", "unverified_limitations")
@@ -348,8 +343,10 @@ def impact(root: Path, record: dict[str, Any]) -> dict[str, Any]:
         paths = set(_git(root, "diff", "HEAD", "--name-only", "-z").split("\0"))
     paths.update(_git(root, "ls-files", "--others", "--exclude-standard", "-z").split("\0"))
     paths.discard("")
-    # 核验会话自己的排他锁是运行时临时文件，不属于用户声明的源码改动。
+    # 核验会话自己的排他锁与发布会话锁都是运行时临时文件，
+    # 不属于用户声明的源码改动；只忽略协议形状匹配的会话锁，其他同目录文件仍须申报。
     paths.discard("build/.quality-session.lock")
+    paths = {path for path in paths if not re.fullmatch(r"\.release-session-locks/REL-[0-9a-f]{12}\.lock", path)}
     declared = record.get("scope", [])
     # 以当前 import 图求反向闭包；动态 import 和删掉的依赖明确保留为人工复核限制。
     graph: dict[str, set[str]] = {}

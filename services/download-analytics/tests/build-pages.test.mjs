@@ -34,8 +34,12 @@ test("the build injects the version and the real DMG size, inlines the template 
     assert.equal(info.dmgBytes, 28_400_000);
     const worker = readFileSync(join(out, "_worker.js"), "utf8");
     assert.doesNotMatch(worker, /__CURRENT_VERSION__|__CURRENT_DMG_BYTES__/, "占位符必须全部替换掉");
-    assert.doesNotMatch(worker, /from "\.\/landing\.mjs"|^export function landingPage/m, "模板必须已内联进单文件");
+    assert.doesNotMatch(worker, /from ["']\.\//, "最终 Worker 不得保留相对 import");
     const built = await import(pathToFileURL(join(out, "_worker.js")).href);
+    for (const [name, value] of Object.entries(built)) {
+      if (name !== "default") assert.equal(typeof value, "function", `${name} 必须是函数导出`);
+    }
+
     const page = built.page("9.8.7", 28_400_000);
     assert.match(page, /<span class="i">9\.8\.7 约 28 MB<\/span>/);
     assert.equal(built.dmgBytesFor("9.8.7"), 28_400_000, "构建出来的默认字节数就是 DMG 的真实大小");

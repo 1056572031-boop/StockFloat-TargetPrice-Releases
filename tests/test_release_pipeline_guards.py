@@ -1,4 +1,5 @@
 import base64
+import io
 import json
 import os
 import runpy
@@ -171,6 +172,19 @@ class GitIdentityTests(SFCase):
 
 
 class ReleaseVersionGuardTests(SFCase):
+    def test_timeout_summary_uses_resolved_timeout_values(self):
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory(prefix="timeout-summary-") as assets:
+            with mock.patch.object(publish, "resolve_timeouts", return_value=(123.0, 4.0)), \
+                    mock.patch.object(sys, "argv", ["publish_update_release.py", "--assets", assets,
+                                                      "--notes", "/tmp/notes"]), \
+                    mock.patch("builtins.print") as printer:
+                with self.assertRaisesRegex(SystemExit, "更新资产不完整"):
+                    publish.main()
+        first_call = printer.call_args_list[0]
+        self.assertIn("123", first_call.args[0])
+        self.assertIn("4", first_call.args[0])
+
     def test_candidate_must_be_newer_than_live_version(self):
         newer = ".".join(("1", "4", "118"))
         live = ".".join(("1", "4", "117"))

@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { readCloudflareToken } from "../feedback-worker/cloudflare-auth.mjs";
 import {
-  SITE_PATHSPEC, assetDrift, cleanBuildEnv, dirtyPageInputs, dirtySiteInputs, findPreviewForPage, journalVerdict, pageFingerprint, shipProblems,
+  SITE_PATHSPEC, assetDrift, cleanBuildEnv, dirtyPageInputs, dirtySiteInputs, findPreviewForPage, journalVerdict, pageFingerprint, reconciliationState, shipProblems,
   shouldRetryReadback, stampOf, stampOfPage, stampOfTool, syncVerdict, toolFingerprint,
 } from "./site-inputs.mjs";
 import { acquireDeployLock, appendJournal, journalPath, readJournal, releaseDeployLock } from "./deploy-journal.mjs";
@@ -263,6 +263,14 @@ export function isRollbackTarget(target, currentId) {
   return Boolean(target && target.id !== currentId && target.environment === "production" && deploymentSucceeded(target));
 }
 
+export function reconcileDecision(events, liveDeploymentId) {
+  const usable = (events || []).filter(event => event && event.phase !== "unreadable");
+  if (usable.at(-1)?.phase !== "pending") return null;
+  const state = reconciliationState(usable, liveDeploymentId);
+  if (!["interrupted-before-switch", "interrupted-after-switch"].includes(state.state)) return null;
+  return { pending: usable.at(-1), state: state.state };
+}
+
 async function rollback(deploymentId) {
   if (!/^[0-9a-f-]{36}$/i.test(deploymentId)) usage();
   const repoRoot = gitTop();
@@ -458,37 +466,43 @@ async function reconcile(flags) {
 async function reconcileLocked(flags, repoRoot) {
   const allowed = flags.filter(flag => flag === "--confirm" || flag === "--abandon");
   if (!allowed.includes("--confirm") || allowed.length !== flags.length) usage();
-  const abandon = flags.includes("--abandon");
-  const events = await readJournal(repoRoot);
-  const last = journalVerdict(events, null);
-  const pending = [...events].reverse().find(event => event.phase === "pending");
-  if (!pending || !["interrupted-before-switch", "interrupted-after-switch"].includes(last.state)) {
+  return reconcilePendingDeployment({
+    events: await readJournal(repoRoot),
+    projectConfig,
+    cloudflare,
+    appendJournal: entry => appendJournal(repoRoot, entry),
+    abandon: flags.includes("--abandon"),
+  });
+}
+
+export async function reconcilePendingDeployment({ events, projectConfig, cloudflare, appendJournal, abandon = false }) {
+  const usable = (events || []).filter(event => event && event.phase !== "unreadable");
+  const pending = usable.at(-1);
+  if (!pending || pending.phase !== "pending") {
     throw new Error("there is no unfinished deploy in the journal; nothing to reconcile");
   }
   const config = await projectConfig();
   const deploymentId = config.canonical_deployment?.id || "";
   if (!deploymentId) throw new Error("the live deployment id is unavailable; check the site first");
   if (deploymentId === pending.previous_deployment_id) {
-    await appendJournal(repoRoot, { phase: "failed", commit: pending.commit, page_fingerprint: pending.page_fingerprint,
+    await appendJournal({ phase: "failed", commit: pending.commit, page_fingerprint: pending.page_fingerprint,
       tool_fingerprint: pending.tool_fingerprint, error: "reconciled: production never switched", reconciled: true });
-    console.log(JSON.stringify({ reconciled: "not-switched", live_deployment_id: deploymentId }, null, 2));
-    return;
+    return { reconciled: "not-switched", live_deployment_id: deploymentId };
   }
   const record = await cloudflare(`/pages/projects/${project}/deployments/${deploymentId}`);
   if (stampOfPage(record?.deployment_trigger?.metadata?.commit_message) !== pending.page_fingerprint) {
     if (!abandon) {
       throw new Error(`production is ${deploymentId}, but it does not carry the interrupted deploy's page fingerprint ${pending.page_fingerprint}; inspect the site, then rerun with --abandon to record this attempt as failed`);
     }
-    await appendJournal(repoRoot, { phase: "failed", commit: pending.commit, page_fingerprint: pending.page_fingerprint,
+    await appendJournal({ phase: "failed", commit: pending.commit, page_fingerprint: pending.page_fingerprint,
       tool_fingerprint: pending.tool_fingerprint, error: "reconciled with --abandon: production holds different content",
       reconciled: true });
-    console.log(JSON.stringify({ reconciled: "abandoned", live_deployment_id: deploymentId }, null, 2));
-    return;
+    return { reconciled: "abandoned", live_deployment_id: deploymentId };
   }
-  await appendJournal(repoRoot, { phase: "complete", commit: pending.commit, page_fingerprint: pending.page_fingerprint,
+  await appendJournal({ phase: "complete", commit: pending.commit, page_fingerprint: pending.page_fingerprint,
     tool_fingerprint: pending.tool_fingerprint, deployment_id: deploymentId, previous_deployment_id: pending.previous_deployment_id,
     reconciled: true });
-  console.log(JSON.stringify({ reconciled: "switched", live_deployment_id: deploymentId }, null, 2));
+  return { reconciled: "switched", live_deployment_id: deploymentId };
 }
 
 // 只读对账：线上首页引用的素材指纹与本地构建逐个比，再读正式部署记录里的内容指纹戳。不部署，不写线上任何东西。
@@ -564,7 +578,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     if (command === "preview" && rest.length === 0) await deployPreview();
     else if (command === "ship") await ship(rest);
     else if (command === "status" && rest.length === 0) await status();
-    else if (command === "reconcile") await reconcile(rest);
+    else if (command === "reconcile") console.log(JSON.stringify(await reconcile(rest), null, 2));
     else if (command === "rollback" && rest.length === 1) await rollback(rest[0]);
     else usage();
   } catch (error) {

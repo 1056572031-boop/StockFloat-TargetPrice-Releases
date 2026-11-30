@@ -131,6 +131,18 @@ class PayloadCase(DiagnosticsBranchCase):
         self.assertTrue(body["stale"],
                         "滞后态读不出来，就等于「重试了半小时」和「刚恢复」在包里同形")
 
+    def test_thread_diagnostics_failure_keeps_false_and_records_issue(self):
+        def broken_runtime_diagnostics():
+            raise RuntimeError("runtime diagnostics unavailable")
+
+        with mock.patch.object(self.win, "quote_runtime_diagnostics", broken_runtime_diagnostics):
+            files = self._export()
+        runtime = json.loads(files["runtime.json"])
+        self.assertFalse(runtime["quote_thread_alive"])
+        self.assertFalse(runtime["minute_thread_alive"])
+        self.assertIn("runtime.quote_thread_alive", files["diagnostics.txt"])
+        self.assertIn("runtime.minute_thread_alive", files["diagnostics.txt"])
+
     # ---- 桶 3：身份与 OTA ----
 
     def test_identity_block_names_this_generation(self):

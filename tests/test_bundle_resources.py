@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import mock_open, patch
 
 from tests._base import SFCase
+from sf_constants import RELEASE_SEQUENCE
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,7 +47,7 @@ class TestBundleResources(SFCase):
         bundle = package_resources([])["bundle_kwargs"]
         info_plist = bundle["info_plist"]
         self.assertIsInstance(info_plist["SkyrocketReleaseSequence"], int)
-        self.assertEqual(info_plist["SkyrocketReleaseSequence"], 1)
+        self.assertEqual(info_plist["SkyrocketReleaseSequence"], RELEASE_SEQUENCE)
         self.assertIsInstance(info_plist["CFBundleShortVersionString"], str)
         self.assertIsInstance(info_plist["CFBundleVersion"], str)
 

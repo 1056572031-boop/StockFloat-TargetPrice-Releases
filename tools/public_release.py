@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import io
 import json
@@ -22,8 +23,9 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from sf_constants import APP_VERSION  # noqa: E402
-from release_identity import REPO, SUPPORT_EMAIL, TAG  # noqa: E402
-from public_docs_check import problems  # noqa: E402
+from tools.release_identity import REPO, SUPPORT_EMAIL, TAG  # noqa: E402
+from tools.public_docs_check import problems  # noqa: E402
+from tools import quality_evidence  # noqa: E402
 
 PUBLIC_BRANCH = "public-source"
 PUBLIC_FEEDBACK_REPO = b"1056572031-boop/Skyrocket-Private-Feedback"
@@ -370,26 +372,132 @@ SNAPSHOT_SCRUBBED_ENV = ("SF_SKIP_COVERAGE", "SF_RANDOM_ORDER", "SF_GUARD_PROBE"
                          "SF_LOCK_PROBE", "SF_LOCK_PROBE_DIR")
 
 
-def regress_snapshot(root: Path = ROOT, command=None, work: Path | None = None) -> int:
-    """在导出的公开快照副本里，按公开 CI 的口径跑一遍回归，返回命令退出码。
+def _atomic_bytes(path: Path, value: bytes) -> None:
+    """Durably replace an evidence file without exposing a partial record."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=".snapshot-evidence-", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(value)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
-    公开 CI 跑的是脱敏快照而不是开发树，只在快照里才红的那一类（v1.4.102、v1.4.104、v1.4.111）
-    以前要到发布之后才看得见。本函数只导出和本地运行：不提交到公开仓库、不推送、不上传。
-    """
-    base = work if work is not None else root / "build"
-    base.mkdir(parents=True, exist_ok=True)
-    out = Path(tempfile.mkdtemp(prefix="public_regress_v%s_" % APP_VERSION, dir=base)) / "source"
-    export_source(out, root)
-    # 解释器环境不属于快照内容：挂一条未跟踪的链接，让 run_tests.sh 找得到工程内 .venv。
-    if (root / ".venv").exists():
-        (out / ".venv").symlink_to((root / ".venv").resolve())
+
+def _atomic_json(path: Path, value: dict) -> None:
+    _atomic_bytes(path, (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+
+
+def _snapshot_export_policy_token() -> str:
+    """Fingerprint the export rules that decide what the regression actually ran."""
+    payload = {"excluded": EXCLUDED, "export_only": EXPORT_ONLY, "docs": DOCS,
+               "public_docs_dir_files": PUBLIC_DOCS_DIR_FILES}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _snapshot_environment() -> tuple[dict, dict]:
+    """Build the child environment and a non-sensitive receipt contract."""
     env = {key: value for key, value in os.environ.items()
            if not key.startswith("GIT_") and key not in SNAPSHOT_SCRUBBED_ENV}
-    env.update(SF_PUBLIC_REGRESSION="1", QT_QPA_PLATFORM="offscreen")
+    required = {"SF_PUBLIC_REGRESSION": "1", "QT_QPA_PLATFORM": "offscreen"}
+    env.update(required)
+    contract = {"required": required, "scrubbed": list(SNAPSHOT_SCRUBBED_ENV),
+                "git_prefix_excluded": True,
+                # Do not copy arbitrary parent values into durable release evidence.
+                "forwarded": {}}
+    return env, contract
+
+
+def regress_snapshot(root: Path = ROOT, command=None, work: Path | None = None, *,
+                     anchor_path: Path | None = None, evidence_out: Path | None = None) -> int:
+    """Run regression in an exported public snapshot, optionally producing bound evidence.
+
+    The legacy invocation returns only the command exit code.  Receipt mode requires
+    both anchor and output paths, so a partial identity can never look reusable.
+    """
+    if (anchor_path is None) != (evidence_out is None):
+        raise ValueError("snapshot receipt requires both anchor_path and evidence_out")
+    receipt_mode = anchor_path is not None
+    anchor = None
+    if receipt_mode:
+        assert anchor_path is not None
+        import importlib
+        release_anchor = importlib.import_module("tools.release_anchor")
+        anchor = release_anchor.load_anchor(Path(anchor_path), root=root)
+    base = work if work is not None else root / "build"
+    base.mkdir(parents=True, exist_ok=True)
     argv = list(command) if command is not None else ["./run_tests.sh"]
-    print("Public snapshot regression in " + str(out))
-    code = subprocess.run(argv, cwd=out, env=env).returncode
-    print("Public snapshot regression exit code: %d" % code)
+    started_at = datetime.now(timezone.utc).isoformat()
+    code = 1
+    out: Path | None = None
+    snapshot_tree_token = None
+    error_type = None
+    failure: Exception | None = None
+    captured_stdout, captured_stderr = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(captured_stdout), contextlib.redirect_stderr(captured_stderr):
+            out = Path(tempfile.mkdtemp(prefix="public_regress_v%s_" % APP_VERSION, dir=base)) / "source"
+            export_source(out, root)
+            # The interpreter environment is deliberately untracked in the snapshot.
+            if (root / ".venv").exists():
+                (out / ".venv").symlink_to((root / ".venv").resolve())
+            snapshot_tree_token = run(["git", "rev-parse", "HEAD"], out).strip()
+            env, _ = _snapshot_environment()
+            print("Public snapshot regression in " + str(out))
+            result = subprocess.run(argv, cwd=out, env=env, capture_output=True, text=True, check=False)
+            captured_stdout.write(result.stdout)
+            captured_stderr.write(result.stderr)
+            code = result.returncode
+            print("Public snapshot regression exit code: %d" % code)
+    except Exception as exc:
+        failure = exc
+        error_type = type(exc).__name__
+        if isinstance(exc, subprocess.TimeoutExpired):
+            code = 124
+            if exc.stdout:
+                captured_stdout.write(exc.stdout.decode() if isinstance(exc.stdout, bytes) else exc.stdout)
+            if exc.stderr:
+                captured_stderr.write(exc.stderr.decode() if isinstance(exc.stderr, bytes) else exc.stderr)
+        else:
+            code = getattr(exc, "returncode", 1)
+            if not isinstance(code, int):
+                code = 1
+    ended_at = datetime.now(timezone.utc).isoformat()
+    if receipt_mode:
+        assert anchor is not None and evidence_out is not None
+        log_path = Path(evidence_out).with_suffix(".log")
+        log_text = ("[stdout]\n" + captured_stdout.getvalue() + "\n[stderr]\n"
+                    + captured_stderr.getvalue())
+        _atomic_bytes(log_path, log_text.encode("utf-8", "replace"))
+        _, environment = _snapshot_environment()
+        receipt = {
+            "schema_version": 1,
+            "status": "passed" if code == 0 and error_type is None else "failed",
+            "anchor_id": anchor["anchor_id"],
+            "anchor_digest": release_anchor.anchor_digest(anchor),
+            "source_identity": anchor["source_identity"],
+            "snapshot_tree_token": snapshot_tree_token,
+            "snapshot_path": str(out.resolve()) if out is not None else None,
+            "export_policy_token": _snapshot_export_policy_token(),
+            "argv": argv,
+            "environment": environment,
+            "log_path": str(log_path.resolve()),
+            "log_sha256": hashlib.sha256(log_text.encode("utf-8", "replace")).hexdigest(),
+            "started_at": started_at,
+            "ended_at": ended_at,
+            "exit_code": code,
+            "inflight": False,
+        }
+        if error_type is not None:
+            receipt["error_type"] = error_type
+        _atomic_json(Path(evidence_out), receipt)
+    sys.stdout.write(captured_stdout.getvalue())
+    sys.stderr.write(captured_stderr.getvalue())
+    if failure is not None:
+        raise failure
     return code
 
 
@@ -499,13 +607,23 @@ def main(argv=None) -> int:
     parser.add_argument("--audit", type=Path)
     parser.add_argument("--audit-public-history", action="store_true")
     parser.add_argument("--regress-snapshot", action="store_true")
+    parser.add_argument("--snapshot-anchor", type=Path,
+                        help="release anchor that binds a snapshot-regression receipt")
+    parser.add_argument("--evidence-out", type=Path,
+                        help="write snapshot-regression receipt to this path")
     parser.add_argument("--assets-output", type=Path,
                         help="复制本轮四项公开发行资产到指定目录，供后续发布闸门读回")
     args = parser.parse_args(argv)
     if args.regress_snapshot:
         if args.self_test or args.publish or args.source_only or args.audit or args.audit_public_history:
             parser.error("--regress-snapshot cannot be combined with another action")
-        return regress_snapshot()
+        if (args.snapshot_anchor is None) != (args.evidence_out is None):
+            parser.error("--snapshot-anchor and --evidence-out must be supplied together")
+        if args.snapshot_anchor is None:
+            return regress_snapshot()
+        return regress_snapshot(anchor_path=args.snapshot_anchor, evidence_out=args.evidence_out)
+    if args.snapshot_anchor or args.evidence_out:
+        parser.error("--snapshot-anchor and --evidence-out require --regress-snapshot")
     if args.audit_public_history:
         if args.self_test or args.publish or args.source_only or args.audit:
             parser.error("--audit-public-history cannot be combined with another action")
@@ -539,7 +657,6 @@ def main(argv=None) -> int:
             if args.assets_output:
                 copy_public_assets(args.assets_output, (dmg, application, archive, sums))
             publish_documents(out)
-            import quality_evidence
             import release_state
             receipt = {"version": APP_VERSION, "public_commit": commit,
                        "source": release_state.source_snapshot(ROOT),

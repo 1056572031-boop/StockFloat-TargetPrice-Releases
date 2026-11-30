@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { commandText, isRollbackTarget, previewBranchForCommit, previewWranglerConfig } from "../pages-control.mjs";
+import { commandText, isRollbackTarget, previewBranchForCommit, previewWranglerConfig, reconcilePendingDeployment } from "../pages-control.mjs";
 
 const ok = { name: "deploy", status: "success" };
 const deployment = (extra = {}) => ({ id: "aaaaaaaa-0000-0000-0000-000000000001", environment: "production", latest_stage: ok, ...extra });
@@ -45,4 +45,73 @@ test("the preview branch name is derived from a full commit hash and nothing els
     assert.throws(() => previewBranchForCommit(bad), /commit is unavailable/, `不合规的 commit 值 ${JSON.stringify(bad)} 必须被拒绝`);
   }
   assert.notEqual(previewBranchForCommit("0123456789abcdef0123456789abcdef01234567"), "main", "预览分支永远不能撞生产分支");
+});
+
+test("reconcile result keeps the CLI-readable result shape", async () => {
+  const entries = [];
+  const result = await reconcilePendingDeployment({
+    events: [{ phase: "pending", commit: "c", previous_deployment_id: "previous", page_fingerprint: "0123456789abcdef" }],
+    projectConfig: async () => ({ canonical_deployment: { id: "current" } }),
+    cloudflare: async () => ({ deployment_trigger: { metadata: { commit_message: "page:0123456789abcdef" } } }),
+    appendJournal: async entry => entries.push(entry),
+  });
+  assert.deepEqual(result, { reconciled: "switched", live_deployment_id: "current" });
+});
+
+test("reconcile abandon marks mismatched production as failed", async () => {
+  const entries = [];
+  const result = await reconcilePendingDeployment({
+    events: [{ phase: "pending", commit: "c", previous_deployment_id: "previous", page_fingerprint: "0123456789abcdef" }],
+    projectConfig: async () => ({ canonical_deployment: { id: "current" } }),
+    cloudflare: async () => ({ deployment_trigger: { metadata: { commit_message: "page:other-fingerprint" } } }),
+    appendJournal: async entry => entries.push(entry),
+    abandon: true,
+  });
+  assert.deepEqual(result, { reconciled: "abandoned", live_deployment_id: "current" });
+  assert.equal(entries[0].phase, "failed");
+});
+
+test("reconcile does not call cloud services for an already completed journal", async () => {
+  let calls = 0;
+  await assert.rejects(reconcilePendingDeployment({
+    events: [{ phase: "pending" }, { phase: "complete" }],
+    projectConfig: async () => { calls += 1; return {}; },
+    cloudflare: async () => { calls += 1; return {}; },
+    appendJournal: async () => { calls += 1; },
+  }), /there is no unfinished deploy/);
+  assert.equal(calls, 0);
+});
+
+test("reconcile writes complete for a switched canonical deployment", async () => {
+  const entries = [];
+  await reconcilePendingDeployment({
+    events: [{ phase: "pending", commit: "c", previous_deployment_id: "previous", page_fingerprint: "0123456789abcdef" }],
+    projectConfig: async () => ({ canonical_deployment: { id: "current" } }),
+    cloudflare: async () => ({ deployment_trigger: { metadata: { commit_message: "page:0123456789abcdef" } } }),
+    appendJournal: async entry => entries.push(entry),
+  });
+  assert.equal(entries[0].phase, "complete");
+  assert.equal(entries[0].deployment_id, "current");
+});
+
+test("reconcile writes failed for a canonical deployment that never switched", async () => {
+  const entries = [];
+  await reconcilePendingDeployment({
+    events: [{ phase: "pending", commit: "c", previous_deployment_id: "previous" }],
+    projectConfig: async () => ({ canonical_deployment: { id: "previous" } }),
+    cloudflare: async () => { throw new Error("must not read deployment record"); },
+    appendJournal: async entry => entries.push(entry),
+  });
+  assert.equal(entries[0].phase, "failed");
+});
+
+test("reconcile does not write when the canonical deployment id is unavailable", async () => {
+  let writes = 0;
+  await assert.rejects(reconcilePendingDeployment({
+    events: [{ phase: "pending", previous_deployment_id: "previous" }],
+    projectConfig: async () => ({ canonical_deployment: {} }),
+    cloudflare: async () => ({}),
+    appendJournal: async () => { writes += 1; },
+  }), /live deployment id is unavailable/);
+  assert.equal(writes, 0);
 });

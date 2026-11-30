@@ -25,19 +25,20 @@ except ImportError:  # pragma: no cover
     from tests._base import SFCase
 
 import stock_float_window as window
+from stock_float_window import FloatWindow as FloatWindowUnderTest
 
-shutdown = window.FloatWindow._shutdown_threads  # discipline-ok(R5): unified exit lifecycle entry
-persist_exit = window.FloatWindow._persist_on_exit  # discipline-ok(R5): exit persistence boundary
-arm_clear = window.FloatWindow._arm_clear_timer  # discipline-ok(R5): calendar-driven timer entry
-sync_panel = window.FloatWindow._sync_target_panel  # discipline-ok(R5): visible target state synchronization
+shutdown = FloatWindowUnderTest._shutdown_threads  # discipline-ok(R5): unified exit lifecycle entry
+persist_exit = FloatWindowUnderTest._persist_on_exit  # discipline-ok(R5): exit persistence boundary
+arm_clear = FloatWindowUnderTest._arm_clear_timer  # discipline-ok(R5): calendar-driven timer entry
+sync_panel = FloatWindowUnderTest._sync_target_panel  # discipline-ok(R5): visible target state synchronization
 WINDOW_X, WINDOW_Y, WINDOW_HEIGHT = 100, 200, 224
 MIN_TIMER_MS = 1
 BJ = datetime.timezone(datetime.timedelta(hours=8))
-nap = window.FloatWindow._nap  # discipline-ok(R5): quote-loop sleep fallback boundary
-prefetch = window.FloatWindow._prefetch_calendar  # discipline-ok(R5): startup calendar orchestration
-adopt = window.FloatWindow._adopt_targets_for  # discipline-ok(R5): stock-switch target adoption
+nap = FloatWindowUnderTest._nap  # discipline-ok(R5): quote-loop sleep fallback boundary
+prefetch = FloatWindowUnderTest._prefetch_calendar  # discipline-ok(R5): startup calendar orchestration
+adopt = FloatWindowUnderTest._adopt_targets_for  # discipline-ok(R5): stock-switch target adoption
 minimize = window.FloatWindow.minimize_to_dock
-flash_tick = window.FloatWindow._flash_tick  # discipline-ok(R5): animation timer delivery boundary
+flash_tick = FloatWindowUnderTest._flash_tick  # discipline-ok(R5): animation timer delivery boundary
 running_bundle_id = window._running_bundle_id  # discipline-ok(R5): installed identity read boundary
 
 
@@ -455,6 +456,298 @@ class RunningBundleIdentityFailures(SFCase):
                 self.assertEqual(running_bundle_id(), "")
             self.assertEqual(log.call_args.args[1], "WARNING")
             self.assertIn("bundle id unreadable", log.call_args.args[0])
+
+
+diagnostics_ready = FloatWindowUnderTest._on_diagnostics_ready  # discipline-ok(R5): completion callback boundary
+finish_diagnostics = FloatWindowUnderTest._finish_diagnostics_export  # discipline-ok(R5): synchronous controller handoff
+apply_now = FloatWindowUnderTest._apply_stock_now  # discipline-ok(R5): stock-switch reset boundary
+start_flash = FloatWindowUnderTest._start_price_flash  # discipline-ok(R5): timer orchestration boundary
+drop_tick = FloatWindowUnderTest._drop_flash_tick  # discipline-ok(R5): timer failure recovery boundary
+watch_screen = FloatWindowUnderTest._watch_screen_geometry  # discipline-ok(R5): OS signal subscription boundary
+arm_session = FloatWindowUnderTest._arm_session_timer  # discipline-ok(R5): calendar-to-timer boundary
+session_boundary = FloatWindowUnderTest._on_session_boundary  # discipline-ok(R5): session recovery boundary
+animations_suspended = FloatWindowUnderTest._animations_suspended  # discipline-ok(R5): visibility failure boundary
+quit_after_threads = FloatWindowUnderTest._quit_after_threads  # discipline-ok(R5): bounded background cleanup boundary
+maybe_drop = FloatWindowUnderTest._maybe_trigger_drop_flash  # discipline-ok(R5): optional alert dispatch boundary
+dot_should_run = FloatWindowUnderTest._dot_should_run  # discipline-ok(R5): repaint eligibility failure boundary
+dot_armed = FloatWindowUnderTest._dot_armed  # discipline-ok(R5): trading eligibility failure boundary
+
+
+class DiagnosticsCompletionCases(SFCase):
+    def setUp(self):
+        super().setUp()
+        self.reveal, self.tooltip, self.swallowed = mock.Mock(), mock.Mock(), mock.Mock()
+        self.track_patch(mock.patch("subprocess.Popen", self.reveal))
+        self.track_patch(mock.patch.object(window.QToolTip, "showText", self.tooltip))
+        self.track_patch(mock.patch.object(window, "log_swallow", self.swallowed))
+        self.track_patch(mock.patch.object(window, "log_line"))
+        self.point = window.QPoint(400, 300)
+        self.target = host(running=True, _diagnostics_exporting=True,
+                           _diagnostics_thread=object(), width=lambda: 240,
+                           mapToGlobal=mock.Mock(return_value=self.point))
+
+    def assert_completed(self):
+        self.assertFalse(vars(self.target)["_diagnostics_exporting"])
+        self.assertIsNone(vars(self.target)["_diagnostics_thread"])
+
+    def test_success_reveals_exact_archive_and_displays_completion(self):
+        output = "/fixture/diagnostics.zip"
+        diagnostics_ready(self.target, (output, None))
+        self.assert_completed()
+        self.reveal.assert_called_once_with(["/usr/bin/open", "-R", output])
+        self.tooltip.assert_called_once_with(self.point, "诊断信息已导出：%s" % output, self.target)
+        self.target.mapToGlobal.assert_called_once_with(window.QPoint(120, 10))
+        self.swallowed.assert_not_called()
+
+    def test_reveal_failure_still_displays_export_success_and_logs_os_error(self):
+        error = OSError("Finder unavailable")
+        self.reveal.side_effect = error
+        diagnostics_ready(self.target, ("/fixture/report.zip", None))
+        self.assert_completed()
+        self.tooltip.assert_called_once_with(self.point, "诊断信息已导出：/fixture/report.zip", self.target)
+        self.swallowed.assert_called_once_with("stock_float_window.reveal_diagnostics", error)
+
+    def test_export_failure_does_not_launch_finder(self):
+        diagnostics_ready(self.target, (None, "archive failed"))
+        self.assert_completed()
+        self.reveal.assert_not_called()
+        self.tooltip.assert_called_once_with(self.point, "诊断信息导出失败，请查看日志", self.target)
+
+    def test_late_completion_after_shutdown_clears_worker_without_ui(self):
+        self.target.running = False
+        diagnostics_ready(self.target, ("/fixture/report.zip", None))
+        self.assert_completed()
+        self.reveal.assert_not_called()
+        self.tooltip.assert_not_called()
+
+    def test_sync_finish_passes_archive_ownership_and_signal_callback(self):
+        emit, finish = mock.Mock(), mock.Mock()
+        target = host(_diagnostics_controller=host(finish_sync=finish),
+                      diagnostics_ready=host(emit=emit))
+        finish_diagnostics(target, "archive.zip", "temporary.zip", "requested.zip")
+        finish.assert_called_once_with("archive.zip", "temporary.zip", "requested.zip", emit)
+
+
+class FlashRecoveryCases(SFCase):
+    def target(self):
+        driver = window.AnimDriver()
+        target = host(_anim_driver=driver, _minimized=False, isVisible=lambda: True,
+                      _flash_timer=host(start=mock.Mock(), stop=mock.Mock()),
+                      _flash_drop_timer=host(stop=mock.Mock()),
+                      update=mock.Mock(), _repaint_now=mock.Mock())
+        vars(target)["_animations_suspended"] = lambda: animations_suspended(target)
+        return target, driver
+
+    def test_price_flash_starts_real_driver_and_stops_at_deadline(self):
+        target, driver = self.target()
+        with mock.patch.object(window.time, "monotonic", return_value=1000.0):
+            start_flash(target)
+        self.assertTrue(driver.price_flash_on)
+        self.assertEqual(driver.price_flash_until, 1000.0 + window.FLASH_DUR)
+        vars(target)["_flash_timer"].start.assert_called_once_with()
+        target.update.assert_called_once_with()
+        with mock.patch.object(window.time, "monotonic", return_value=driver.price_flash_until):
+            flash_tick(target)
+        self.assertFalse(driver.price_flash_on)
+        vars(target)["_flash_timer"].stop.assert_called_once_with()
+        vars(target)["_repaint_now"].assert_called_once_with()
+
+    def test_hidden_price_flash_does_not_arm_driver_or_timer(self):
+        target, driver = self.target()
+        target.isVisible = lambda: False
+        start_flash(target)
+        self.assertEqual(driver.price_flash_until, 0.0)
+        vars(target)["_flash_timer"].start.assert_not_called()
+        target.update.assert_not_called()
+
+    def test_visibility_error_fails_open_and_allows_price_flash(self):
+        target, driver = self.target()
+        target.isVisible = mock.Mock(side_effect=RuntimeError("widget deleted"))
+        with mock.patch.object(window.time, "monotonic", return_value=1000.0):
+            start_flash(target)
+        self.assertTrue(driver.price_flash_on)
+        vars(target)["_flash_timer"].start.assert_called_once_with()
+
+    def test_drop_flash_runs_to_completion_then_stops_and_repaints(self):
+        target, driver = self.target()
+        driver.start_drop_flash()
+        for _ in range(window.FLASH_DROP_PHASES - 1):
+            drop_tick(target)
+        vars(target)["_flash_drop_timer"].stop.assert_not_called()
+        drop_tick(target)
+        self.assertFalse(driver.flash_drop_on)
+        self.assertEqual(driver.flash_drop_count, window.FLASH_DROP_PHASES)
+        vars(target)["_flash_drop_timer"].stop.assert_called_once_with()
+        self.assertEqual(vars(target)["_repaint_now"].call_count, window.FLASH_DROP_PHASES)
+
+    def test_drop_feature_disabled_does_not_consume_cooldown_or_start_animation(self):
+        target = host(_anim_driver=host(check_drop_flash=mock.Mock()),
+                      _start_drop_flash=mock.Mock())
+        with mock.patch.object(window, "feature_enabled", return_value=False):
+            maybe_drop(target, -5.0)
+        vars(target)["_anim_driver"].check_drop_flash.assert_not_called()
+        vars(target)["_start_drop_flash"].assert_not_called()
+
+    def test_failed_drop_dispatch_is_logged_without_aborting_quote_handler(self):
+        failure = RuntimeError("animation timer deleted")
+        driver = window.AnimDriver()
+        target = host(_anim_driver=driver, _start_drop_flash=mock.Mock(side_effect=failure))
+        with mock.patch.object(window, "feature_enabled", return_value=True), \
+             mock.patch.object(window.time, "monotonic", return_value=1000.0), \
+             mock.patch.object(window, "log_line") as log:
+            maybe_drop(target, -100.0)
+        vars(target)["_start_drop_flash"].assert_called_once_with()
+        self.assertTrue(driver.flash_drop_last)
+        log.assert_called_once_with("drop flash check error: %r" % (failure,))
+
+    def test_short_chart_stops_dot_but_geometry_or_calendar_errors_fail_open(self):
+        target = host(_minimized=False, isVisible=lambda: True, _chart_expanded=True,
+                      minute_points=[10.0], _minute_stale=False,
+                      height=lambda: window.CHART_TOP,
+                      _is_trading_time=mock.Mock(side_effect=RuntimeError("calendar offline")))
+        self.assertFalse(dot_should_run(target))
+        target.height = mock.Mock(side_effect=RuntimeError("geometry unavailable"))
+        self.assertTrue(dot_should_run(target))
+        self.assertTrue(dot_armed(target))
+
+    def test_drop_repaint_exception_stops_timer_and_clears_highlight(self):
+        target, driver = self.target()
+        driver.start_drop_flash()
+        # Start on the next phase so the failing repaint would otherwise leave it lit.
+        driver.flash_drop_on = False
+        failure = RuntimeError("paint unavailable")
+        vars(target)["_repaint_now"].side_effect = failure
+        with mock.patch.object(window, "log_line") as log:
+            drop_tick(target)
+        self.assertFalse(driver.flash_drop_on)
+        vars(target)["_flash_drop_timer"].stop.assert_called_once_with()
+        log.assert_called_once_with("drop flash tick error: %r" % (failure,))
+        vars(target)["_repaint_now"].side_effect = None
+        driver.start_drop_flash()
+        drop_tick(target)
+        self.assertEqual(driver.flash_drop_count, 1)
+        self.assertEqual(vars(target)["_repaint_now"].call_count, 2)
+
+
+class StockSwitchCleanupCases(SFCase):
+    def test_optional_cleanup_failures_do_not_keep_old_stock_data_or_skip_fetch(self):
+        driver = window.AnimDriver()
+        driver.start_price_flash(1000.0)
+        driver.start_drop_flash()
+        driver.start_rainbow(1000.0)
+        driver.anim_from_price, driver.anim_to_price = 90.0, 99.0
+        driver.anim_from_pct, driver.anim_to_pct = 1.0, 2.0
+        def broken():
+            return mock.Mock(side_effect=RuntimeError("timer deleted"))
+
+        target = host(code="sh600519", _anim_driver=driver,
+                      _flash_timer=host(stop=broken()), _rainbow_timer=host(stop=broken()),
+                      _flash_drop_timer=host(stop=broken()), _close_target_panel=broken(),
+                      _adopt_targets_for=mock.Mock(), quote=object(), minute_points=[90.0],
+                      _real_price=99.0, _price_is_fallback=False, _minute_day="old",
+                      _minute_stale=True, _minute_last_ok_at=100.0, _minute_fail=5,
+                      _width_content_key="old", _width_dirty=False, _line_ver=7,
+                      _disp_price=99.0, _disp_pct=2.0, _pct_unknown=True,
+                      _anim_timer=host(stop=mock.Mock()), _roll_pending={"old": 1},
+                      _roll_prev={"old": 1}, _roll_anim={"old": 1},
+                      _after_save_config=mock.Mock(), _bg_cfg="glass",
+                      x=lambda: WINDOW_X, y=lambda: WINDOW_Y, height=lambda: WINDOW_HEIGHT,
+                      update=mock.Mock(), _force_fetch=mock.Mock())
+        with mock.patch.object(window, "save_config", return_value=False) as save:
+            self.assertTrue(apply_now(target, "sz000001"))
+        self.assertEqual(target.code, "sz000001")
+        self.assertIsNone(target.quote)
+        self.assertEqual(target.minute_points, [])
+        state = vars(target)
+        for name in ("_real_price", "_minute_last_ok_at", "_minute_fail"):
+            self.assertEqual(state[name], 0)
+        for name in ("_disp_price", "_disp_pct", "_width_content_key"):
+            self.assertIsNone(state[name])
+        for name in ("_roll_pending", "_roll_prev", "_roll_anim", "_target_retry_quotes"):
+            self.assertEqual(state[name], {})
+        self.assertTrue(state["_price_is_fallback"])
+        self.assertFalse(state["_minute_stale"])
+        self.assertFalse(state["_pct_unknown"])
+        self.assertTrue(state["_width_dirty"])
+        self.assertEqual(state["_line_ver"], 8)
+        self.assertEqual((driver.anim_from_price, driver.anim_to_price,
+                          driver.anim_from_pct, driver.anim_to_pct), (0.0, 0.0, 0.0, 0.0))
+        self.assertFalse(driver.price_flash_on)
+        self.assertFalse(driver.flash_drop_on)
+        self.assertFalse(driver.rainbow_active(1000.0))
+        state["_adopt_targets_for"].assert_called_once_with("sz000001")
+        state["_anim_timer"].stop.assert_called_once_with()
+        save.assert_called_once_with("sz000001", WINDOW_X, WINDOW_Y, WINDOW_HEIGHT, "glass")
+        state["_after_save_config"].assert_called_once_with(False)
+        target.update.assert_called_once_with()
+        state["_force_fetch"].assert_called_once_with()
+        for name in ("_flash_timer", "_rainbow_timer", "_flash_drop_timer"):
+            state[name].stop.assert_called_once_with()
+        state["_close_target_panel"].assert_called_once_with()
+
+
+class ScreenAndSessionRecoveryCases(SFCase):
+    def test_missing_screen_is_ignored_and_failed_signal_does_not_skip_other_binding(self):
+        callback = mock.Mock()
+        target = host(_on_screen_changed=callback)
+        watch_screen(target, None)
+        class Signal:
+            def __init__(self, failing):
+                self.failing = failing
+                self.callbacks = []
+
+            def connect(self, slot):
+                if self.failing:
+                    raise RuntimeError("screen deleted")
+                self.callbacks.append(slot)
+
+            def emit(self):
+                for slot in self.callbacks:
+                    slot()
+
+        for failing in ("geometryChanged", "availableGeometryChanged"):
+            with self.subTest(failing=failing):
+                callback.reset_mock()
+                signals = {name: Signal(name == failing)
+                           for name in ("geometryChanged", "availableGeometryChanged")}
+                watch_screen(target, host(**signals))
+                for name, signal in signals.items():
+                    self.assertEqual(len(signal.callbacks), 0 if name == failing else 1)
+                    signal.emit()
+                callback.assert_called_once_with()
+
+    def test_calendar_failure_arms_minimum_retry_instead_of_losing_session_timer(self):
+        timer = host(start=mock.Mock())
+        with mock.patch.object(window, "seconds_to_session_change", side_effect=RuntimeError("calendar unavailable")):
+            arm_session(host(_session_timer=timer))
+        timer.start.assert_called_once_with(200)
+
+    def test_deleted_session_timer_does_not_escape_handler(self):
+        failure = RuntimeError("timer deleted")
+        timer = host(start=mock.Mock(side_effect=failure))
+        with mock.patch.object(window, "seconds_to_session_change", return_value=60.0):
+            self.assertIsNone(arm_session(host(_session_timer=timer)))
+        timer.start.assert_called_once_with(60000)
+
+    def test_session_failure_still_resynchronizes_dot_and_rearms_boundary(self):
+        failure = RuntimeError("nap unavailable")
+        target = host(_is_trading_time=lambda: False, _minute_stale=True,
+                      _update_nap_policy=mock.Mock(side_effect=failure),
+                      _sync_dot_timer=mock.Mock(), _arm_session_timer=mock.Mock())
+        with mock.patch.object(window, "log_swallow") as swallowed:
+            session_boundary(target)
+        swallowed.assert_called_once_with("stock_float_window._on_session_boundary", failure)
+        vars(target)["_sync_dot_timer"].assert_called_once_with()
+        vars(target)["_arm_session_timer"].assert_called_once_with()
+
+    def test_failed_bounded_wait_does_not_skip_other_workers_or_quit_request(self):
+        broken = host(wait=mock.Mock(side_effect=RuntimeError("QThread deleted")))
+        healthy = host(wait=mock.Mock())
+        with mock.patch.object(window.QApplication, "quit", side_effect=RuntimeError("app deleted")) as quit_app:
+            self.assertIsNone(quit_after_threads(None, [broken, healthy]))
+        broken.wait.assert_called_once_with(2000)
+        healthy.wait.assert_called_once_with(2000)
+        quit_app.assert_called_once_with()
 
 
 if __name__ == "__main__":

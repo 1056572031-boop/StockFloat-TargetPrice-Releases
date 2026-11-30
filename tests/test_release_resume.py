@@ -69,7 +69,7 @@ class _TempCase(SFCase):
         self.evidence = Path(temp.name) / "evidence"
         self.root.mkdir()
         (self.root / "sf_constants.py").write_text('APP_VERSION = "%s"\n' % VERSION, encoding="utf-8")
-        snapshot = mock.patch("release_state.source_snapshot", return_value={"head": HEAD})
+        snapshot = mock.patch("tools.release_state.source_snapshot", return_value={"head": HEAD})
         self.addCleanup(snapshot.stop)
         snapshot.start()
         index = mock.patch.object(resume, "verify_index")
@@ -133,6 +133,17 @@ class PlanTests(_TempCase):
             at += 1
         smoke = self.steps[-1][2]
         self.assertIn(" ".join(smoke[3:]), source)       # --platform cocoa --timeout 30
+
+    def test_publisher_plan_carries_receipt_store_boundary_for_real_ota_step(self):
+        record = Path("/records/quality.json")
+        with_publish = resume.plan("py", VERSION, "feat/x", APP, record)
+        publish_step = next(item for item in with_publish if item[0] == resume.PUBLISH_STEP)
+        self.assertIn("--receipt-store", publish_step[2])
+        self.assertIn("--release-state", publish_step[2])
+        source = (REPO / "build_release.sh").read_text(encoding="utf-8")
+        publisher = source[source.index('"$VENV_PY" tools/publish_update_release.py --assets'):]
+        self.assertIn("--receipt-store", publisher)
+        self.assertIn("--release-state", publisher)
 
     def test_publish_step_exists_only_when_a_quality_record_is_given_and_comes_first(self):
         record = Path("/records/quality.json")
@@ -313,6 +324,62 @@ class RunStepsTests(_TempCase):
         self.assertIn("8-final-smoke", str(caught.exception), "要把可选的步骤名列出来")
         self.assertEqual(runner.calls, [])
 
+    def test_second_session_owner_is_rejected_before_the_runner_runs(self):
+        runner = FakeRunner()
+        anchor_id = "REL-0123456789ab"
+        with mock.patch.object(resume, "load_state", return_value={"anchor_id": anchor_id}), \
+                mock.patch.object(resume, "release_branch", return_value="main"), \
+                mock.patch.object(resume, "run_steps") as run_steps:
+            with mock.patch.object(resume.release_anchor, "acquire_session_lock",
+                                   side_effect=RuntimeError("session_busy: held")) as lock:
+                code = resume.main(["run", "--root", str(self.root), "--state", str(self.root / "state.json"),
+                                    "--evidence", str(self.evidence), "--apply"])
+        self.assertEqual(code, 2)
+        lock.assert_called_once_with(self.root, anchor_id)
+        run_steps.assert_not_called()
+        self.assertEqual(runner.calls, [])
+
+    def test_dead_ota_owner_is_reconciled_only_with_injected_remote_observation(self):
+        marker = self.evidence / "rest-6-publish-ota.inflight"
+        marker.parent.mkdir(exist_ok=True)
+        marker.write_text(json.dumps({
+            "step": "6-publish-ota", "anchor_id": "REL-0123456789ab",
+            "owner_pid": 999999, "owner_started_at": "dead-owner", "owner_token": "a" * 32,
+            "target": "manifest.json", "inflight": True,
+        }), encoding="utf-8")
+        with mock.patch.object(resume, "owner_is_alive", return_value=False):
+            with self.assertRaisesRegex(ValueError, "remote|reconcil|unknown|inflight"):
+                resume.reconcile_inflight(self.evidence, "6-publish-ota", remote_reader=lambda: None)
+        self.assertTrue(marker.exists())
+
+        for payload, label in (({"anchor_id": "REL-0123456789ab", "owner_token": "0" * 32,
+                                 "pid": os.getpid(), "started_at": "now", "step": "6.0-public-release"}, "active"),
+                               ("{not-json", "corrupt")):
+            with self.subTest(label=label):
+                self.evidence.mkdir(exist_ok=True)
+                marker = self.evidence / "rest-6.0-public-release.inflight"
+                marker.write_text(json.dumps(payload) if isinstance(payload, dict) else payload, encoding="utf-8")
+                runner = FakeRunner()
+                with self.assertRaisesRegex(ValueError, "inflight"):
+                    self.run_it(runner, apply=True, binding={"anchor_id": "REL-0123456789ab"})
+                self.assertEqual(runner.calls, [])
+                self.assertTrue(marker.exists())
+                marker.unlink()
+
+    def test_missing_rc_log_or_binding_never_skips_a_bound_success(self):
+        self.write_results()
+        context = {"anchor_id": "REL-0123456789ab"}
+        for missing in ("rc", "log", "binding"):
+            with self.subTest(missing=missing):
+                self.write_results()
+                name, _hard, argv = self.steps[0]
+                binding = resume.binding_data(self.evidence, name, argv, context)
+                (self.evidence / ("rest-%s.binding.json" % name)).write_text(json.dumps(binding), encoding="utf-8")
+                (self.evidence / ("rest-%s.%s" % (name, missing if missing != "binding" else "binding.json"))).unlink()
+                runner = FakeRunner()
+                self.run_it(runner, apply=True, binding=context)
+                self.assertIn("public_release.py", runner.commands()[0])
+
     def test_the_old_exit_code_is_withdrawn_before_a_redo_so_an_interrupt_cannot_keep_it(self):
         self.write_results()
         runner = FakeRunner(raises={"smoke_frozen_app": KeyboardInterrupt()})
@@ -337,23 +404,22 @@ class RunStepsTests(_TempCase):
         with self.assertRaises(KeyboardInterrupt):
             resume.run_steps(self.root, self.evidence, steps, "feat/x", apply=True,
                              redo=(resume.PUBLISH_STEP,), runner=runner)
-        self.assertFalse(ota_rc.exists())
+        self.assertEqual(resume.step_rc(self.evidence, resume.PUBLISH_STEP), None)
         out = self.root / "interrupted-ota.log"
         ok, problems = resume.compose(self.root, self.evidence, [self.write_publish_log()], APP, out, STARTED)
         self.assertFalse(ok, "被中断的 OTA 重做不能被合成日志忽略")
         self.assertIn(resume.PUBLISH_STEP, " ".join(problems))
         self.assertFalse(out.exists())
 
-    def test_inflight_marker_overrides_old_success_and_forces_retry(self):
+    def test_inflight_marker_preserves_ambiguous_success_for_manual_diagnosis(self):
         self.write_results()
         marker = self.evidence / "rest-8-final-smoke.inflight"
         marker.write_text("started", encoding="utf-8")
         runner = FakeRunner()
-        code, _ = self.run_it(runner, apply=True)
-        self.assertEqual(code, 0)
-        self.assertEqual(len(runner.calls), 1)
-        self.assertIn("smoke_frozen_app", runner.commands()[0])
-        self.assertFalse(marker.exists())
+        with self.assertRaisesRegex(ValueError, "inflight"):
+            self.run_it(runner, apply=True)
+        self.assertEqual(runner.calls, [])
+        self.assertTrue(marker.exists())
 
     def test_interrupted_push_readback_cannot_reuse_old_ahead_result(self):
         self.write_results(ahead="0\n")
@@ -453,12 +519,83 @@ class RunStepsTests(_TempCase):
             self.assertEqual(resume.timeout_for_step("7-push", 9999.0), 9999.0)
 
 
+    def test_binding_matches_rejects_missing_invalid_and_changed_evidence(self):
+        name, _hard, argv = self.steps[0]
+        context = {"anchor_id": "REL-0123456789ab"}
+        self.evidence.mkdir()
+        self.assertFalse(resume.binding_matches(self.evidence, name, argv, context))
+        (self.evidence / ("rest-%s.rc" % name)).write_text("0\n")
+        (self.evidence / ("rest-%s.log" % name)).write_text("log\n")
+        binding = resume.binding_data(self.evidence, name, argv, context)
+        path = self.evidence / ("rest-%s.binding.json" % name)
+        path.write_text(json.dumps(binding))
+        self.assertTrue(resume.binding_matches(self.evidence, name, argv, context))
+        (self.evidence / ("rest-%s.log" % name)).write_text("changed\n")
+        self.assertFalse(resume.binding_matches(self.evidence, name, argv, context))
+        path.write_text("{not-json")
+        self.assertFalse(resume.binding_matches(self.evidence, name, argv, context))
+
+    def test_resume_identity_rejects_missing_anchor_candidate_digest_and_commit(self):
+        state = self.write_state(stage=resume.PENDING_STAGE)
+        value = json.loads(state.read_text())
+        for mutation, message in (
+                ({"stage": "complete"}, "released_pending_acceptance"),
+                ({"anchor_id": None}, "anchor/candidate"),
+                ({"anchor_id": "REL-0123456789ab", "anchor_digest": "0" * 64,
+                  "anchor_path": str(self.root / "anchor.json"),
+                  "candidate_identity": {}, "source": {}}, "anchor"),
+        ):
+            broken = json.loads(state.read_text())
+            broken.update(mutation)
+            with self.subTest(mutation=mutation):
+                with mock.patch.object(resume.release_anchor, "load_anchor", side_effect=ValueError("anchor")):
+                    expected = message if mutation.get("source") != {} else "anchor"
+                    with self.assertRaisesRegex(ValueError, expected):
+                        resume.resume_identity(self.root, state, broken)
+        self.assertEqual(value["stage"], resume.PENDING_STAGE)
+
+    def test_inflight_owner_and_reconciliation_fail_closed_until_remote_is_same(self):
+        marker = self.evidence / "rest-step.inflight"
+        self.evidence.mkdir(exist_ok=True)
+        marker.write_text(json.dumps({"pid": 123}), encoding="utf-8")
+        with mock.patch.object(resume.os, "kill", side_effect=ProcessLookupError):
+            self.assertFalse(resume.owner_is_alive({"pid": 123}))
+        with mock.patch.object(resume.os, "kill", side_effect=PermissionError):
+            self.assertTrue(resume.owner_is_alive({"pid": 123}))
+        with self.assertRaisesRegex(ValueError, "仍活跃"):
+            with mock.patch.object(resume, "owner_is_alive", return_value=True):
+                resume.reconcile_inflight(self.evidence, "step", remote_reader=lambda: None)
+        with mock.patch.object(resume, "owner_is_alive", return_value=False):
+            with self.assertRaisesRegex(ValueError, "unknown"):
+                resume.reconcile_inflight(self.evidence, "step")
+            with self.assertRaisesRegex(ValueError, "不允许"):
+                resume.reconcile_inflight(self.evidence, "step", remote_reader=lambda: "different")
+            self.assertEqual(resume.reconcile_inflight(
+                self.evidence, "step", remote_reader=lambda: resume.ota_protocol.RemoteAssetStatus.SAME), "finished")
+        self.assertFalse(marker.exists())
+
+    def test_inflight_start_and_finish_reject_missing_or_changed_owner(self):
+        with self.assertRaisesRegex(ValueError, "anchor"):
+            resume._start_inflight(self.evidence, "step", {})  # discipline-ok(R5): 直接测试 inflight 的锚点校验边界
+        marker, token = resume._start_inflight(  # discipline-ok(R5): 直接测试真实 inflight 写入入口
+            self.evidence, "step", {"anchor_id": "REL-0123456789ab"}
+        )
+        marker.write_text("{not-json", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "损坏"):
+            resume._finish_inflight(marker, token)  # discipline-ok(R5): 直接测试损坏 marker 的收尾拒绝边界
+        marker.write_text(json.dumps({"owner_token": "other"}), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "所有者"):
+            resume._finish_inflight(marker, token)  # discipline-ok(R5): 直接测试 owner token 不匹配的收尾拒绝边界
+        marker.unlink()
+
+
 def process_alive(pid):
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     return True
+
 
 
 class ProcessGroupTests(_TempCase):
@@ -912,7 +1049,7 @@ class StateTests(_TempCase):
                 current = dict(source, **{field: changed})
                 path = self.write_state(source=source)
                 with mock.patch.object(resume, "git_output", return_value=HEAD), \
-                        mock.patch("release_state.source_snapshot", return_value=current):
+                        mock.patch("tools.release_state.source_snapshot", return_value=current):
                     with self.assertRaisesRegex(ValueError, "源码或文档"):
                         resume.load_state(path, self.root, (resume.PENDING_STAGE,), require_snapshot=True)
 
@@ -949,7 +1086,7 @@ class StateTests(_TempCase):
 
 class BindingContextTests(SFCase):
     def test_missing_or_changed_binding_refuses_before_compose(self):
-        from release_state import reference
+        from tools.release_state import reference
 
         for case in ("observations", "quality", "manifest", "quality_changed", "manifest_changed"):
             with self.subTest(case=case), tempfile.TemporaryDirectory(prefix="sf_resume_binding_") as temp:
@@ -1023,8 +1160,8 @@ class RealSourceIdentityTests(SFCase):
         self._exercise_ledger_transition(noncanonical=False)
 
     def _exercise_ledger_transition(self, *, noncanonical):
-        import release_state
-        from release_sequence import mark_published
+        import tools.release_state as release_state
+        from tools.release_sequence import mark_published
 
         with tempfile.TemporaryDirectory(prefix="sf_resume_ledger_") as temp:
             root = Path(temp).resolve()
@@ -1172,7 +1309,7 @@ class RealSourceIdentityTests(SFCase):
                                                require_snapshot=True)["version"], VERSION)
 
     def test_run_and_compose_reject_index_drift(self):
-        import release_state
+        import tools.release_state as release_state
 
         with tempfile.TemporaryDirectory(prefix="sf_resume_index_") as temp:
             root = Path(temp).resolve()
@@ -1222,7 +1359,7 @@ class RealSourceIdentityTests(SFCase):
                     git("update-index", "--cacheinfo", "100644", original_blob, "fixture.py")
 
     def test_run_rejects_dirty_source_docs_and_new_build_inputs(self):
-        import release_state
+        import tools.release_state as release_state
 
         with tempfile.TemporaryDirectory(prefix="sf_resume_identity_") as temp:
             root = Path(temp).resolve()
@@ -1297,7 +1434,7 @@ class MainTests(_TempCase):
         return "feat/x" if "--abbrev-ref" in args else HEAD
 
     def common(self, command, **state):
-        from release_state import reference
+        from tools.release_state import reference
         state_path = self.write_state(**state)
         record = self.root / "bound-quality.json"
         manifest = record.with_suffix(".manifest.json")
@@ -1357,7 +1494,7 @@ class MainTests(_TempCase):
         for apply in (False, True):
             with self.subTest(apply=apply):
                 argv = self.common("run") + (["--apply"] if apply else [])
-                with mock.patch("release_state.source_snapshot", return_value={"head": HEAD, "changed": True}), \
+                with mock.patch("tools.release_state.source_snapshot", return_value={"head": HEAD, "changed": True}), \
                         mock.patch.object(resume, "run_steps") as steps:
                     code, _, err = self.run_main(*argv)
                 self.assertEqual(code, 2)
@@ -1371,7 +1508,7 @@ class MainTests(_TempCase):
         self.assertEqual(code, 0)
         guard = steps.call_args.kwargs["verify_source"]
         guard()
-        with mock.patch("release_state.source_snapshot", return_value={"head": HEAD, "changed": True}):
+        with mock.patch("tools.release_state.source_snapshot", return_value={"head": HEAD, "changed": True}):
             with self.assertRaisesRegex(ValueError, "源码或文档"):
                 guard()
 
@@ -1402,7 +1539,7 @@ class MainTests(_TempCase):
         steps.assert_not_called()
 
     def test_apply_accepts_exact_bound_record_and_rejects_changed_manifest(self):
-        from release_state import reference
+        from tools.release_state import reference
         record = self.root / "quality.json"
         manifest = record.with_suffix(".manifest.json")
         record.write_text("{}", encoding="utf-8")
@@ -1425,7 +1562,7 @@ class MainTests(_TempCase):
             steps.assert_not_called()
 
     def test_apply_without_quality_argument_still_validates_bound_record(self):
-        from release_state import reference
+        from tools.release_state import reference
         record = self.root / "quality.json"
         manifest = record.with_suffix(".manifest.json")
         record.write_text("{}", encoding="utf-8")
@@ -1587,7 +1724,7 @@ class MainTests(_TempCase):
         target = self.root / "drift.log"
         argv = self.common("compose") + ["--publish-log", str(source), "--out", str(target)]
         self.bind_results(argv)
-        with mock.patch("release_state.source_snapshot", return_value={"head": HEAD, "changed": True}):
+        with mock.patch("tools.release_state.source_snapshot", return_value={"head": HEAD, "changed": True}):
             code, _, _ = self.run_main(*argv)
         self.assertNotEqual(code, 0)
         self.assertFalse(target.exists())

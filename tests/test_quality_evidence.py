@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -47,6 +48,22 @@ class TestQualityEvidenceValidation(SFCase):
             for item in self.record["scenarios"]
         ))
         self.assertTrue(evidence.validate(self.record) == [])
+
+    def test_quality_evidence_module_imports_when_sys_path_does_not_contain_root(self):
+        script = Path(evidence.__file__).resolve()
+        result = subprocess.run(
+            [str(Path(sys.executable)), "-c",
+             "import importlib.util; spec=importlib.util.spec_from_file_location('isolated_quality', %r); "
+             "module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module); "
+             "assert module.ROOT.is_dir()" % str(script)],
+            cwd=Path("/tmp"), capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        root = Path(__file__).resolve().parents[1]
+        script = root / "tools" / "quality_evidence.py"
+        result = subprocess.run([str(root / ".venv" / "bin" / "python3"), str(script), "--self-test"],
+                                cwd=root, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_boolean_exit_code_is_not_an_integer_receipt(self):
         self.record["verification_evidence"][0]["exit_code"] = True
@@ -678,6 +695,18 @@ class TestExecutionReceipt(SFCase):
                 receipt_path, receipt["source_start"]
             )))
 
+    def test_impact_ignores_only_runtime_release_session_locks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = self._root(directory)
+            session_dir = root / ".release-session-locks"
+            session_dir.mkdir()
+            (session_dir / "REL-0123456789ab.lock").write_text("runtime lock", encoding="utf-8")
+            (session_dir / "unexpected.lock").write_text("must remain visible", encoding="utf-8")
+            with patch.object(evidence.gate_stamp, "git_head", return_value=gate_stamp.NO_GIT):
+                result = evidence.impact(root, {"scope": []})
+            self.assertNotIn(".release-session-locks/REL-0123456789ab.lock", result["changed_files"])
+            self.assertIn(".release-session-locks/unexpected.lock", result["changed_files"])
+
     def test_stale_and_future_receipts_are_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             root = self._root(directory)
@@ -693,6 +722,39 @@ class TestExecutionReceipt(SFCase):
                     self.assertTrue(any("有效窗口" in item for item in evidence.check_receipt(
                         receipt_path, receipt["source_start"]
                     )))
+
+    def test_execution_failures_retain_rejectable_receipts_and_release_session_lock(self):
+        real_run = subprocess.run
+        for mode, expected_code, expected_timeout in (("timeout", 124, True), ("missing", 127, False)):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                root = self._root(directory)
+                command = ["fixture-command", mode]
+
+                def selective_run(argv, *args, **kwargs):
+                    if argv == command:
+                        if mode == "timeout":
+                            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+                        raise OSError("fixture executable unavailable")
+                    return real_run(argv, *args, **kwargs)
+
+                with patch.object(evidence.subprocess, "run", side_effect=selective_run):
+                    path = evidence.run_command(root, Path(directory) / "evidence", command,
+                                                level=1, timeout=1)
+                receipt = evidence.load(path)
+                self.assertEqual(receipt["exit_code"], expected_code)
+                self.assertEqual(receipt["timed_out"], expected_timeout)
+                errors = evidence.check_receipt(path, receipt["source_start"])
+                self.assertIn("执行未通过", errors)
+                if expected_timeout:
+                    self.assertTrue(any("执行超时" in item for item in errors))
+                else:
+                    self.assertIn("fixture executable unavailable", (path.parent / "command.log").read_text())
+                self.assertNotIn("执行日志缺失或篡改", errors)
+                recovered = evidence.run_command(root, Path(directory) / "evidence",
+                                                 ["/usr/bin/true"], level=1)
+                good = evidence.load(recovered)
+                self.assertEqual(evidence.check_receipt(recovered, good["source_start"]), [])
+                self.assertNotEqual(path, recovered)
 
     def test_invalid_level_cannot_be_recorded(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1097,6 +1159,26 @@ class TestVerifyIntegration(SFCase):
         errors = evidence.verify_release_candidate(
             self.root, self.record, self.base, self.manifest_path)
         self.assertTrue(any("OTA 清单 SHA-256" in item for item in errors), errors)
+
+    def test_ota_metadata_mismatch_is_rejected_even_after_manifest_is_resealed(self):
+        self.make_release_candidate()
+        ota = self.base / "Skyrocket-update.json"
+        original = json.loads(ota.read_text())
+        cases = (("version", "0.0.0", "OTA 清单版本"),
+                 ("size", 999, "OTA 清单大小"),
+                 ("url", "https://example.invalid/unrelated.zip", "OTA 清单下载地址"))
+        for field, value, expected in cases:
+            with self.subTest(field=field):
+                changed = copy.deepcopy(original)
+                if field == "version":
+                    changed[field] = value
+                else:
+                    changed["archive"][field] = value
+                ota.write_text(json.dumps(changed))
+                self.seal()
+                errors = evidence.verify_release_candidate(
+                    self.root, self.record, self.base, self.manifest_path)
+                self.assertTrue(any(expected in item for item in errors), errors)
 
     def test_post_release_scope_exclusions_require_reasons(self):
         self.make_release_candidate()

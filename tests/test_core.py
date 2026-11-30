@@ -3,6 +3,7 @@
 
 依赖：本机需能 import PyQt6（源码模块顶层 import PyQt6）。
 """
+import datetime
 import json
 import os
 import sys
@@ -406,6 +407,30 @@ class TestFetchQuoteFallback(unittest.TestCase):
         q = m.fetch_quote("sh600519")
         self.assertEqual(q["name"], "贵州茅台")
         self.assertEqual(sf_quote._LAST_QUOTE_SOURCE, "sina")
+
+    def test_primary_timeout_falls_back_to_current_timestamped_sina_quote(self):
+        """备源不仅要能返回，还必须带来源时间并能通过当前行情判定。"""
+        now = datetime.datetime(2026, 10, 14, 10, 0,
+                                tzinfo=datetime.timezone(datetime.timedelta(hours=8)))
+
+        def hg(url, **kw):  # discipline-ok(R5): isolate primary/backup URLs for the end-to-end fallback contract.
+            if "qt.gtimg.cn" in url:
+                raise TimeoutError("primary timeout")
+            fields = [""] * 33
+            fields[0:6] = ["贵州茅台", "10.1", "9.9", "10.0", "10.5", "9.8"]
+            fields[30:32] = ["2026-10-14", "09:59:55"]
+            return 'var hq_str_sh600519="%s";' % ",".join(fields)
+
+        sf_quote.http_get = hg
+        sf_quote._LAST_QUOTE_SOURCE = None  # discipline-ok(R5): reset the module source probe because no public reset API exists.
+        try:
+            with unittest.mock.patch.object(sf_quote, "_beijing_now", return_value=now):  # discipline-ok(R5): inject the product clock at the private lookup used by quote freshness.
+                quote = m.ensure_current_quote("sh600519", m.fetch_quote("sh600519"))
+        finally:
+            sf_quote.http_get = _ORIG_HTTP_GET
+        self.assertEqual(sf_quote.get_last_quote_source(), "sina")
+        self.assertEqual(quote.source_code, "sh600519")
+        self.assertTrue(sf_quote.quote_is_current(quote, now))
 
     def test_both_fail_raises(self):
         def hg(code, **kw):

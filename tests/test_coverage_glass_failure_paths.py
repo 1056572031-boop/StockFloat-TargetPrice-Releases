@@ -33,6 +33,67 @@ relative_order = glass.GlassMixin._order_glass_below_content  # discipline-ok(R5
 reassert_top = glass.GlassMixin._reassert_top  # discipline-ok(R5): forced re-top latch contract
 flush_mask = glass.GlassMixin._glass_mask_flush  # discipline-ok(R5): same-frame mask convergence
 TIME = 1000.0
+
+
+class GlassDiagnosticResultTests(SFCase):
+    """Keep collection orchestration real; isolate only WindowServer adapters."""
+
+    def collect(self, real_state, embedded=False, fail_number=False):
+        from types import SimpleNamespace
+
+        def number():
+            if fail_number:
+                raise RuntimeError("window number unavailable")
+            return 47
+
+        window = SimpleNamespace(
+            hidesOnDeactivate=lambda: False, ignoresMouseEvents=lambda: False,
+            level=lambda: 3, collectionBehavior=lambda: 1, windowNumber=number)
+        subject = SimpleNamespace(**{
+            "_glass_window": SimpleNamespace(windowNumber=lambda: 48),
+            "_popup_surface": object() if embedded else None,
+            "_glass_backend": "liquid" if embedded else "legacy",
+            "_glass_dim": lambda: 0.2,
+            "_gap_evidence": lambda: {"open": False},
+            "_normal_space_id": 1,
+        })
+        with mock.patch.object(glass, "native_cocoa_active", return_value=True), \
+                mock.patch.object(glass, "content_ns_window", return_value=window), \
+                mock.patch.object(glass, "active_space_id", return_value=2), \
+                mock.patch.object(glass, "glass_main_real_state", return_value=real_state), \
+                mock.patch.object(glass, "recent_log_anchors", return_value=[]), \
+                mock.patch.object(glass, "log_swallow"):
+            return glass.GlassMixin.glass_diagnostics(subject)
+
+    def test_window_pair_and_active_space_are_preserved_in_diagnostics(self):
+        result = self.collect({"desync_px": 0, "glass_on_top": False})
+        self.assertEqual(result["numbers"], {"main": 47, "glass": 48})
+        self.assertEqual(result["active_space"], 2)
+        self.assertTrue(result["in_fullscreen_space"])
+        self.assertEqual(result["real_state"], {"desync_px": 0, "glass_on_top": False})
+
+    def test_missing_server_pair_is_reported_as_unknown_not_healthy(self):
+        result = self.collect(None)
+        self.assertIsNone(result["real_state"])
+        self.assertIn("WindowServer", result["real_state_note"])
+
+    def test_failed_window_query_keeps_other_diagnostic_fields(self):
+        result = self.collect(None, fail_number=True)
+        self.assertIsNone(result["real_state"])
+        self.assertIn("SWALLOWED", result["real_state_note"])
+        self.assertEqual(result["gap"], {"open": False})
+
+    def test_unavailable_space_framework_returns_unknown(self):
+        with mock.patch.object(glass, "feature_enabled", return_value=True), \
+                mock.patch.object(glass, "_cgs_libs", side_effect=OSError("framework unavailable")):
+            result = glass.active_space_id()
+        self.assertIsNone(result)
+
+    def test_embedded_surface_does_not_claim_a_separate_window_pair(self):
+        result = self.collect(None, embedded=True)
+        self.assertEqual(result["surface"]["attachment"], "embedded")
+        self.assertNotIn("numbers", result)
+        self.assertIsNone(result["real_state"])
 MAIN_NUMBER, GLASS_NUMBER = 47, 48
 MODEL_WIDTH, MODEL_HEIGHT = 184, 224
 

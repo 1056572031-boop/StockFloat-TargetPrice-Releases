@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": "2026-11-25",
+  "updated": "2026-11-30",
   "notes": {
     "口径": "台账只登记【已进入已发布产物】的缺陷。发版前人工复核与关卡当场抓到、没上线的问题不在这里，它们留在 DELIVERY_CHECKLIST.md 的版本记录里 —— 有意不留分母，避免把两类数字混成一个比率。",
     "channel": "online_user=线上用户实机反馈 / second_machine=双机(外机)验收 / installed_field=装机现场复现 / shipped_unnoticed=已上线但用户看不见或没人报 / gate_liar=关卡与度量自己说假话",
@@ -5848,6 +5848,18 @@
         "更新兼容接口在调用前检查参数：tests/test_window_responsibility_split.py 覆盖内部 TypeError 不重复执行；发行输入和产物仍需同源完整关卡验证"
       ],
       "zero_reason": "按本台账版本归属统计，尚无发现版本或修复版本登记为 1.4.120 的线上逃逸；N36 为用户报告的分时图断口，发现版本未知且修复版本尚未登记，不能当作本轮没有用户报告或已经线上修复。反馈留存风险由另一对话处理；安装、OTA 和真实用户场景尚未验收。"
+    },
+    {
+      "version": "1.4.121",
+      "date": "2026-11-30",
+      "reviewed": true,
+      "escapes_this_round": 0,
+      "defense_added": [
+        "质量证据作用域：仅忽略严格形状的运行时会话锁，其他未跟踪文件仍拒绝正式资格。",
+        "发布会话收尾：helper 启动时刻规范化，EXIT trap 能验证所有权后停止并等待自身 helper。",
+        "生产脚本审查锁：离线发布 flow harness 固定 build_release.sh 审查摘要并测试资格阶段。"
+      ],
+      "zero_reason": "本轮仅修复发布会话锁资格与收尾：严格排除运行时会话锁、规范 helper 启动时刻并锁定审查基线；完整回归、公开快照与候选隔离交付均未发现已发布逃逸。"
     }
   ],
   "comparison_policy": {

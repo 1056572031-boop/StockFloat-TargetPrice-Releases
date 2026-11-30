@@ -37,7 +37,7 @@ try:
 except ImportError:                                            # pragma: no cover
     from tests._base import SFCase                             # noqa: E402
 
-import post_release_click_walkthrough as W                    # noqa: E402
+from tools import post_release_click_walkthrough as W         # noqa: E402
 
 MENU_WIDTH = 152              # §5.9 实测的菜单块尺寸 152x173，用来造"新出现的窗口"
 PANEL_HEIGHT = 220

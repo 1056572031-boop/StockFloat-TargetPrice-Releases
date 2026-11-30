@@ -170,6 +170,61 @@ class TestArchitectureContractRegistration(SFCase):
                     self.assertIsInstance(entry.get(field), str)
                     self.assertTrue(entry[field].strip(), "状态登记字段不能为空：%s" % field)
 
+    def test_window_lifecycle_state_is_registered(self):
+        states = {entry["name"]: entry for entry in self.contract["state_owners"]}
+        lifecycle = states.get("window_lifecycle_state")
+        self.assertIsNotNone(
+            lifecycle,
+            "WindowLifecycleController 的运行/退出状态必须登记 owner、诊断出口和清理责任",
+        )
+        self.assertEqual(lifecycle["owner"], "sf_window_lifecycle.py:WindowLifecycleController")
+        self.assertEqual(lifecycle["diagnostic_port"], "sf_window_lifecycle.py:diagnostics")
+        self.assertEqual(
+            lifecycle["write_scope"],
+            "窗口 running、quitting 和 threads_stopped 状态；由生命周期控制器和退出接线按幂等顺序写入",
+        )
+        self.assertEqual(
+            lifecycle["shutdown"],
+            "quit() 主路径先标记 quitting，停止部分后台控制器后设置 threads_stopped，再设置 running=False；随后唤醒并等待行情/分时线程。aboutToQuit 可直接进入线程收口；重复进入跳过线程收口主体",
+        )
+
+    def test_diagnostic_capture_reads_quote_runtime_controller(self):
+        """诊断应通过主窗公开端口读取线程 owner 的只读出口。"""
+        capture = (ROOT / "sf_diagnostic_capture.py").read_text(encoding="utf-8")
+        window = (ROOT / "stock_float_window.py").read_text(encoding="utf-8")
+        self.assertIn("window.quote_runtime_diagnostics()", capture)
+        self.assertNotIn("window._quote_runtime", capture)
+        self.assertIn("def quote_runtime_diagnostics(self):", window)
+        self.assertIn("return self._quote_runtime.diagnostics()", window)
+        self.assertNotIn('getattr(window, "_quote_thread"', capture)
+        self.assertNotIn('getattr(window, "_minute_thread"', capture)
+
+    def test_diagnostic_capture_preserves_false_thread_fallback(self):
+        """线程 owner 诊断异常时，字段仍应保持旧实现的 False 兜底。"""
+        source = (ROOT / "sf_diagnostic_capture.py").read_text(encoding="utf-8")
+        self.assertIn(
+            '"quote_thread_alive": _field("quote_thread_alive", lambda: bool(',
+            source,
+        )
+        self.assertIn(
+            '"minute_thread_alive": _field("minute_thread_alive", lambda: bool(',
+            source,
+        )
+        self.assertIn(
+            '.get("quote_alive", False)), False)',
+            source,
+        )
+        self.assertIn(
+            '.get("minute_alive", False)), False)',
+            source,
+        )
+
+    def test_glass_stability_observes_the_full_window(self):
+        """稳态判据必须跑完整观察窗口，避免漏掉先稳后抖的间歇性纠正。"""
+        source = (ROOT / "tests" / "_glass_child.py").read_text(encoding="utf-8")
+        self.assertIn("for _ in range(5):", source)
+        self.assertNotIn("if stable_passes >= 3:\n                break", source)
+
     def test_diagnostic_ports_are_real_public_definitions(self):
         for entry in self.contract["state_owners"]:
             module_name, separator, symbol = entry["diagnostic_port"].partition(":")
@@ -410,6 +465,66 @@ class TestNoNewSilentSwallowAnywhere(unittest.TestCase):
             "基线比实测宽 %d 处（各文件额度攒出来的余量）—— 请把 BASELINE 调到"
             "实测值，否则后面新增 10 处以内都不会红。" % slack)
 
+class TestReleaseFlowWiring(SFCase):
+    """Formal release entry points must consume frozen safety identities."""
+
+    @staticmethod
+    def _source():
+        return (ROOT / "build_release.sh").read_text(encoding="utf-8")
+
+    def test_snapshot_receipt_output_and_state_consumption_share_derived_paths(self):
+        source = self._source()
+        self.assertIn('RELEASE_EVIDENCE_DIR="$(dirname "$RELEASE_STATE")"', source)
+        self.assertIn('SNAPSHOT_RECEIPT="$RELEASE_EVIDENCE_DIR/public-snapshot-receipt-v${VERSION}.json"', source)
+        snapshot = source.index("tools/public_release.py --regress-snapshot")
+        consume = source.index("tools/release_state.py prepare-source")
+        snapshot_call = source[snapshot:source.index("|| {", snapshot)]
+        consume_call = source[consume:source.index("\n", consume) + 260]
+        self.assertIn('--snapshot-anchor "${RELEASE_ANCHOR:-$PROJ/build/release-anchor.json}"', snapshot_call)
+        self.assertIn('--evidence-out "${SNAPSHOT_RECEIPT:-$PROJ/build/public-snapshot-receipt-v${VERSION}.json}"', snapshot_call)
+        self.assertIn('--snapshot-receipt "${SNAPSHOT_RECEIPT:-$PROJ/build/public-snapshot-receipt-v${VERSION}.json}"', consume_call)
+
+    def test_publish_prepared_validates_frozen_candidate_without_rebuilding_or_rebinding(self):
+        source = self._source()
+        prepared_validation = source.index('tools/release_state.py validate-frozen')
+        prepared_publish = source.index('tools/release_state.py begin-publish')
+        self.assertIn('--stage candidate_ready', source[prepared_validation:prepared_validation + 260])
+        self.assertIn('--prepared', source[prepared_publish:prepared_publish + 260])
+        candidate_calls = [index for index in range(len(source))
+                           if source.startswith('tools/release_state.py candidate --state', index)]
+        self.assertGreaterEqual(len(candidate_calls), 2)
+        self.assertIn('if [ "$USE_PREPARED" -eq 0 ]', source[candidate_calls[-1] - 100:prepared_publish])
+
+    def test_build_release_holds_the_same_anchor_session_lock_as_resume(self):
+        source = self._source()
+        self.assertIn('tools/release_session.py hold-lock', source)
+        self.assertIn('SESSION_LOCK_PID=', source)
+        resume = (ROOT / "tools/release_resume.py").read_text(encoding="utf-8")
+        self.assertIn('release_anchor.acquire_session_lock(args.root, state["anchor_id"])', resume)
+
+    def test_real_ota_entry_has_local_binding_preflight_and_unknown_is_not_allowed(self):
+        source = self._source()
+        preflight = source.index('tools/release_state.py ota-preflight')
+        publisher = source.index('tools/publish_update_release.py --assets')
+        self.assertLess(preflight, publisher)
+        self.assertIn('--state "$RELEASE_STATE"', source[preflight:publisher])
+        resume = (ROOT / "tools/release_resume.py").read_text(encoding="utf-8")
+        self.assertIn('import ota_protocol', resume)
+        self.assertIn('ota_protocol.OtaReceiptStore', resume)
+
+    def test_irreversible_stage_order_remains_six_zero_to_eight(self):
+        source = self._source()
+        positions = [source.index(marker) for marker in (
+            'step_begin "6 公开资产、更新包上传并切换线上清单"',
+            'step_begin "6.1 公开下载入口部署与读回"',
+            'step_begin "6.2 对外安装说明"',
+            'step_begin "7 推送当前分支到远端"',
+            'step_begin "7.1 桌面分发目录对账"',
+            'step_begin "8 最终启动复验"',
+        )]
+        self.assertEqual(positions, sorted(positions))
+
+
 class TestReleaseChainCallsTheGate(SFCase):
     """发版链必须真的调用回归关卡，而且必须排在**不可逆动作之前**（v1.4.59 补，S7-②）。
 
@@ -435,6 +550,67 @@ class TestReleaseChainCallsTheGate(SFCase):
             pos = s.find(marker)
             self.assertGreater(pos, 0, "找不到 %s，脚本结构变了，这条断言需要重新设计" % what)
             self.assertLess(gate, pos, "关卡核验排在 %s 之后 —— 那已经撤不回了" % what)
+
+    def test_version_read_handles_interpreter_path_with_spaces(self):
+        import subprocess
+        import tempfile
+
+        source = self._text("build_release.sh")
+        version_line = next(line for line in source.splitlines() if line.startswith('VERSION='))
+        with tempfile.TemporaryDirectory(prefix="release path ") as directory:
+            interpreter = pathlib.Path(directory) / "python stub"
+            interpreter.write_text("#!/bin/sh\nprintf '%s\\n' fixture-version\n")
+            interpreter.chmod(0o755)
+            result = subprocess.run(
+                ["/bin/bash", "-c", 'set -e\n' + version_line + '\nprintf "%s" "$VERSION"'],
+                env={"VENV_PY": str(interpreter), "PATH": os.environ.get("PATH", "")},
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "fixture-version")
+
+    def test_release_state_anchor_is_created_after_quality_baseline_and_before_preflight_snapshot(self):
+        source = self._text("build_release.sh")
+        quality = source.find('tools/quality_evidence.py validate "$QUALITY_RECORD"')
+        baseline = source.find('if [ -z "${SF_RELEASE_BASELINE:-}" ]')
+        preflight = source.find('PRECHECK_DIR="$(mktemp')
+        snapshot = source.find('tools/public_release.py --regress-snapshot')
+        init_state = source.find('tools/release_state.py prepare-open --root')
+        self.assertGreater(quality, 0)
+        self.assertGreater(baseline, quality)
+        self.assertGreater(init_state, baseline,
+                           "immutable anchor/state 必须在质量记录和发布基线校验之后创建")
+        self.assertLess(init_state, preflight,
+                        "anchor/state 必须早于前置核验，失败证据才能绑定本轮 anchor")
+        self.assertLess(init_state, snapshot,
+                        "anchor/state 必须早于公开快照回归")
+        qualify = source.find('tools/release_state.py prepare-source')
+        self.assertGreater(qualify, snapshot,
+                           "source_open 创建后，正式资格切换仍应留在公开快照和本地 gate 之后")
+        qualify_call = source[qualify:source.find("\n", qualify) + 300]
+        self.assertIn("--snapshot-receipt", qualify_call,
+                      "source_qualified 必须传入由公开快照生成的 receipt；不能只靠 state 推进")
+        snapshot_call = source[snapshot:source.find("|| {", snapshot)]
+        self.assertIn('--snapshot-anchor "${RELEASE_ANCHOR:-$PROJ/build/release-anchor.json}"', snapshot_call)
+        self.assertIn('--evidence-out "${SNAPSHOT_RECEIPT:-$PROJ/build/public-snapshot-receipt-v${VERSION}.json}"', snapshot_call)
+
+    def test_public_snapshot_failure_keeps_precreated_source_open_state(self):
+        source = self._text("build_release.sh")
+        init_state = source.find('tools/release_state.py init --root')
+        if init_state < 0:
+            init_state = source.find('tools/release_state.py prepare-open --root')
+        snapshot = source.find('tools/public_release.py --regress-snapshot')
+        self.assertGreater(init_state, 0)
+        self.assertGreater(snapshot, init_state)
+        failure = source.find("公开快照回归未通过", snapshot)
+        self.assertGreater(failure, snapshot)
+        self.assertIn("发布 anchor/state 初始化失败", source[init_state:snapshot])
+        self.assertIn("公开快照回归未通过", source[snapshot:failure + 250])
+
+        source = self._text("build_release.sh")
+        self.assertIn('RELEASE_STATE="${SF_RELEASE_STATE:-$PROJ/build/release-state-v${VERSION}.json}"', source)
+        self.assertIn('--state "$RELEASE_STATE"', source)
+        self.assertIn('tools/release_state.py prepare-open --root "$PROJ" --state "$RELEASE_STATE"', source)
 
     def test_snapshot_regression_sits_between_preflight_and_the_stamp_gate(self):
         """公开快照回归排在前置核验之后、回归关卡之前，并且早于所有不可逆动作。
@@ -1134,7 +1310,8 @@ class TestLocalReleaseBoundaries(SFCase):
             with self.subTest(prepare_only=prepare_only):
                 done, calls = self.run_snapshot_regression(prepare_only=prepare_only)
                 self.assertEqual(done.returncode, 0, done.stderr)
-                self.assertEqual(calls, ["tools/public_release.py --regress-snapshot"])
+                self.assertEqual(len(calls), 1)
+                self.assertIn("tools/public_release.py --regress-snapshot", calls[0])
 
     def test_snapshot_regression_is_skipped_where_no_public_snapshot_is_built(self):
         # 本机模式不发公开快照；已备候选在 --prepare-only 时跑过，发布阶段只核验不重做；
@@ -1149,7 +1326,8 @@ class TestLocalReleaseBoundaries(SFCase):
     def test_a_red_snapshot_regression_stops_the_release_before_anything_moves(self):
         done, calls = self.run_snapshot_regression(fail=True)
         self.assertNotEqual(done.returncode, 0)
-        self.assertEqual(calls, ["tools/public_release.py --regress-snapshot"])
+        self.assertEqual(len(calls), 1)
+        self.assertIn("tools/public_release.py --regress-snapshot", calls[0])
         self.assertIn("stub: snapshot regression red", done.stdout)
         self.assertIn("公开快照回归未通过", done.stderr)
         self.assertIn("未移动旧产物", done.stderr)

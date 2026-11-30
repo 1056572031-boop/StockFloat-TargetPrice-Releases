@@ -92,6 +92,7 @@ from sf_quote import degraded_source_streak, get_last_quote_source
 from sf_quote import get_last_minute_source   # 诊断：分时这一路最近成功走的是哪个源
 from sf_quote import QuoteData, ensure_current_quote, quote_is_current
 from sf_quote import _is_trading_time
+from sf_quote import _is_mainland_index_code
 # v1.4.10 功耗：后台线程按需休眠时要卡"交易时段翻转点"，否则会睡过 09:30 开盘
 from sf_quote import seconds_to_session_change
 
@@ -157,6 +158,7 @@ import sf_dock_motion
 # ---- 模块化拆分 sf_utils：显式导入（含私有名） ----
 from sf_utils import fmt_pct
 from sf_utils import _drop_flash_due
+from sf_utils import market_prefix
 
 # ---- 模块化拆分 sf_constants：显式导入（含私有名） ----
 from sf_constants import (ANIM_LARGE_MS, ANIM_LARGE_PCT, ANIM_NORMAL_MS, ANIM_TINY_PRICE,
@@ -1322,6 +1324,10 @@ class FloatWindow(GlassMixin, RenderMixin, QWidget):
     @_minute_thread.setter
     def _minute_thread(self, value):
         self._quote_runtime.replace_minute(value)
+
+    def quote_runtime_diagnostics(self):
+        """Return the thread owner's read-only diagnostics snapshot."""
+        return self._quote_runtime.diagnostics()
 
     @property
     def _editor(self):
@@ -5546,13 +5552,32 @@ QMenu::separator {
             return
         try:
             cached_code = str(snap.get("code") or "").strip()
-            if not cached_code or _normalize_code_6(cached_code) != _normalize_code_6(self.code):
+            current_code = str(self.code or "").strip()
+            if not cached_code or not current_code:
+                return
+            cached_normalized = _normalize_code_6(cached_code)
+            current_normalized = _normalize_code_6(current_code)
+            if cached_normalized is None or current_normalized is None:
+                if cached_code.lower() != current_code.lower():
+                    return                      # 无法归一时只能按完整代码严格匹配
+            elif cached_normalized != current_normalized:
                 return                      # 换过股票：缓存价是别家的，不能用
             # 同号不同交易所也是别家的：sz000001 平安银行与 sh000001 上证指数只差前缀，
             # 只比 6 位数字会把 11.54 元的旧快照预填到 3600 点的指数上。
-            cached_pfx, current_pfx = _explicit_prefix(cached_code), _explicit_prefix(self.code)
+            cached_pfx, current_pfx = _explicit_prefix(cached_code), _explicit_prefix(current_code)
             if cached_pfx and current_pfx and cached_pfx != current_pfx:
                 return
+            if not cached_pfx or not current_pfx:
+                cached_normalized = _normalize_code_6(cached_code)
+                current_normalized = _normalize_code_6(self.code)
+                if cached_normalized is not None and current_normalized is not None:
+                    if cached_normalized.startswith("000"):
+                        return
+                    inferred_pfx = market_prefix(cached_normalized)
+                    if not inferred_pfx or any(
+                            prefix and prefix != inferred_pfx
+                            for prefix in (cached_pfx, current_pfx)):
+                        return
             q = snap.get("quote")
             if not isinstance(q, dict):
                 return
@@ -5597,8 +5622,13 @@ QMenu::separator {
         if isinstance(pts, list) and pts and (not self._is_trading_time() or minute_day == today):
             try:
                 with self._minute_lock:
-                    self.minute_points = [tuple(p) for p in pts
-                                          if isinstance(p, (list, tuple)) and len(p) >= 2]
+                    self.minute_points = [
+                        (p[0], p[1],
+                         None if _is_mainland_index_code(self.code)
+                         else (p[2] if len(p) > 2 else None))
+                        for p in pts
+                        if isinstance(p, (list, tuple)) and len(p) >= 2
+                    ]
                     # v1.3.51：首屏快照写入也必须失效折线/均价线缓存，否则切股后可能残留上一只股票的图
                     self._line_ver += 1
                 # v1.4.7：快照自带交易日 —— 记录归属日，盘中首次拉取失败时

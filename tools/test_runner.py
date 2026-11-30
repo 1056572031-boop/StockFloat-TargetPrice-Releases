@@ -277,6 +277,38 @@ def _diff_user_data(before, after):
     return out
 
 
+def _clear_tool_alias_modules(root: pathlib.Path | str | None = None) -> None:
+    """Remove top-level aliases that load a project tool under its bare stem.
+
+    Some tests use ``spec_from_file_location`` with a bare module name.  That
+    leaves e.g. ``release_identity`` in ``sys.modules`` even though the
+    canonical import is ``tools.release_identity``.  Only remove aliases whose
+    resolved source is a file directly under this tree's ``tools`` directory
+    and whose name is that file's stem; unrelated top-level modules and every
+    ``tools.*`` entry are intentionally untouched.
+    """
+    project_root = (pathlib.Path(root) if root is not None else
+                    pathlib.Path(__file__).resolve().parent.parent).resolve()
+    tools_root = (project_root / "tools").resolve()
+    for name, module in list(sys.modules.items()):
+        if not name or name.startswith("tools.") or "." in name or module is None:
+            continue
+        module_file = getattr(module, "__file__", None)
+        if not module_file:
+            continue
+        try:
+            source = pathlib.Path(module_file).resolve()
+        except (OSError, RuntimeError, TypeError, ValueError):
+            continue
+        if source.parent == tools_root and source.suffix == ".py" and name == source.stem:
+            del sys.modules[name]
+
+
+def _cleanup_tool_aliases(root: pathlib.Path | str | None = None):
+    """Compatibility seam for release tests; delegate to strict tree-aware cleanup."""
+    return _clear_tool_alias_modules(root)
+
+
 # ---------- ⑤ 桌面弹窗拦截 ----------
 # 由来（用户 2026-09-22 反馈）：桌面上"时不时"弹出一个「软件更新 / 正文 / 好」
 # 系统窗口。来源不是 App —— 产品文案里没有"正文"这两个字，它是
@@ -557,6 +589,7 @@ class _Result(unittest.TextTestResult):
         super().__init__(*a, **kw)
 
     def startTest(self, test):
+        _clear_tool_alias_modules()
         _current_case[0] = test.id()
         if self._timeout > 0:
             # exit=True：超时后打印栈并 os._exit，避免整轮无限挂起
@@ -721,6 +754,7 @@ def list_modules(out_path, tests_dir=None):
     tests_dir = tests_dir or os.path.join(root, "tests")
     sys.path.insert(0, root)
     sys.path.insert(0, tests_dir)
+    _clear_tool_alias_modules(root)
     _preimport_project_modules()
     # 按**文件**逐个加载，与 `--module` 完全同一条加载路径。不能按用例 id 里的模块名归类：
     # 测试类被别的文件 import 进来时，同一批用例会在每个导入它的文件里各收集一遍，
@@ -819,6 +853,7 @@ def _run_tests(modules=None):
     before = _snapshot_user_data()
     log_start = user_log_state("debug.log")
     install_ui_dialog_guard()
+    _clear_tool_alias_modules(root)
     _preimport_project_modules()
 
     loader = unittest.TestLoader()
@@ -832,6 +867,7 @@ def _run_tests(modules=None):
     else:
         suite = loader.discover(start_dir="tests", pattern="test_*.py",
                                 top_level_dir=tests_dir)
+    _clear_tool_alias_modules(root)
     cases = list(suite)
     if random_order:
         rnd = random.Random(seed or time.time_ns())

@@ -28,6 +28,103 @@ import coverage
 import test_runner as runner
 
 
+class ToolModuleIsolation(SFCase):
+    def test_discover_does_not_restore_bare_tool_alias(self):
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
+            fixture_root = Path(directory)
+            tools_dir = fixture_root / "tools"
+            tests_dir = fixture_root / "tests"
+            tools_dir.mkdir()
+            tests_dir.mkdir()
+            (tools_dir / "__init__.py").write_text("", encoding="utf-8")
+            (tools_dir / "test_runner.py").write_text("", encoding="utf-8")
+            (tools_dir / "release_identity.py").write_text(
+                "IDENTITY = {'RELEASE_REPO': 'fixture'}\n",
+                encoding="utf-8",
+            )
+            (tests_dir / "__init__.py").write_text("", encoding="utf-8")
+            (tests_dir / "test_discovery_alias_fixture.py").write_text(
+                "import sys\n"
+                "from pathlib import Path\n"
+                "sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))\n"
+                "from tools import release_identity as canonical\n"
+                "import release_identity\n",
+                encoding="utf-8",
+            )
+            original_tools = sys.modules.pop("tools", None)
+            original_canonical = sys.modules.pop("tools.release_identity", None)
+            original_bare = sys.modules.pop("release_identity", None)
+            try:
+                with mock.patch.object(runner, "__file__", str(tools_dir / "test_runner.py")), \
+                        mock.patch.object(runner, "_preimport_project_modules"), \
+                        mock.patch.object(runner, "install_ui_dialog_guard"), \
+                        mock.patch.object(runner, "_snapshot_user_data", side_effect=[{}, {}]), \
+                        mock.patch.object(runner, "user_log_state", return_value=None), \
+                        mock.patch.object(runner, "_report_ui_dialog_violations", return_value=False), \
+                        mock.patch.object(sys, "path", list(sys.path)):
+                    previous_cwd = os.getcwd()
+                    os.chdir(directory)
+                    try:
+                        self.assertEqual(runner._run_tests(), 2)  # discipline-ok(R5): discover/import integration must invoke the runner's private test seam
+                    finally:
+                        os.chdir(previous_cwd)
+
+                canonical = sys.modules.get("tools.release_identity")
+                bare = sys.modules.get("release_identity")
+                self.assertIsNotNone(canonical)
+                self.assertIsNone(bare)
+                self.assertEqual(Path(canonical.__file__).resolve().parent.name, "tools")
+            finally:
+                sys.modules.pop("tools.release_identity", None)
+                sys.modules.pop("release_identity", None)
+                sys.modules.pop("tools", None)
+                if original_tools is not None:
+                    sys.modules["tools"] = original_tools
+                if original_canonical is not None:
+                    sys.modules["tools.release_identity"] = original_canonical
+                if original_bare is not None:
+                    sys.modules["release_identity"] = original_bare
+
+    def test_unresolvable_module_file_is_preserved_without_aborting_cleanup(self):
+        import types
+
+        class UnresolvablePath:
+            def __fspath__(self):
+                raise OSError("fixture module source unavailable")
+
+        module = types.ModuleType("unresolvable_tool_fixture")
+        module.__file__ = UnresolvablePath()
+        with mock.patch.dict(sys.modules, {module.__name__: module}):
+            runner._clear_tool_alias_modules(ROOT)  # discipline-ok(R5): verify runner-owned cleanup tolerates an uninspectable module path
+            self.assertIs(sys.modules[module.__name__], module)
+
+    def test_clears_top_level_tool_alias_but_keeps_canonical_and_unrelated_modules(self):
+        import types
+
+        import tools.release_identity as canonical
+
+        tool_path = ROOT / "tools" / "release_identity.py"
+        alias = types.ModuleType("release_identity")
+        alias.__file__ = str(tool_path)
+        third_party = types.ModuleType("third_party_release_identity")
+        third_party.__file__ = str(tool_path)
+        product = types.ModuleType("sf_release_identity")
+        product.__file__ = str(ROOT / "sf_constants.py")
+        with mock.patch.dict(sys.modules, {
+            "release_identity": alias,
+            "third_party_release_identity": third_party,
+            "sf_release_identity": product,
+            "tools.release_identity": canonical,
+        }, clear=False):
+            runner._clear_tool_alias_modules(ROOT)  # discipline-ok(R5): directly verify runner-owned module isolation before executing tests
+            self.assertNotIn("release_identity", sys.modules)
+            self.assertIs(sys.modules["tools.release_identity"], canonical)
+            self.assertIs(sys.modules["third_party_release_identity"], third_party)
+            self.assertIs(sys.modules["sf_release_identity"], product)
+
+
 class IconIsolation(SFCase):
     def test_focused_environment_redirects_real_icon_write(self):
         import sf_icons

@@ -109,6 +109,14 @@ class TestFallbackPreCloseZero(unittest.TestCase):
         self.assertTrue(any((c[1].get("level") or (c[0][1] if len(c[0]) > 1 else "")) == "WARNING"
                             for c in hits), "日志级别应为 WARNING")
 
+    def test_fallback_quote_preserves_source_code_identity(self):
+        """新浪 A 股备源也必须保留规范代码，不能让来源字段变空。"""
+        out, _, _ = self._run(
+            _sina_payload("正常股", "10.00", "10.00", "11.00", "11.20", "9.80"),
+            code="sh600519",
+        )
+        self.assertEqual(out.source_code, "sh600519")
+
     def test_normal_pre_close_still_computes_pct(self):
         """正常路径未改坏：昨收 10.00、现价 11.00 → pct 10.0。"""
         out, _, lg = self._run(_sina_payload("正常股", "10.00", "10.00", "11.00", "11.20", "9.80"),

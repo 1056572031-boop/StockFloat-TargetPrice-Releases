@@ -812,6 +812,64 @@ class PublishEndToEndTest(SFCase):
         credentials.assert_not_called()
         self.assertEqual(self.state.log, [])
 
+    def test_observation_status_normalizes_enum_bool_and_unknown_failures(self):
+        self.assertIs(self.tool._observation_status(lambda: self.tool.ota_protocol.RemoteAssetStatus.SAME),  # discipline-ok(R5): 直接断言发布工具的观测归一化入口
+                      self.tool.ota_protocol.RemoteAssetStatus.SAME)
+        self.assertIs(self.tool._observation_status(lambda: True), self.tool.ota_protocol.RemoteAssetStatus.SAME)  # discipline-ok(R5): 直接断言发布工具的布尔观测兼容入口
+        self.assertIs(self.tool._observation_status(lambda: False), self.tool.ota_protocol.RemoteAssetStatus.DIFFERENT)  # discipline-ok(R5): 直接断言发布工具的布尔观测兼容入口
+        self.assertIs(self.tool._observation_status(lambda: "same"), self.tool.ota_protocol.RemoteAssetStatus.UNKNOWN)  # discipline-ok(R5): 直接断言发布工具的未知观测拒绝入口
+        self.assertIs(self.tool._observation_status(lambda: (_ for _ in ()).throw(RuntimeError("offline"))),  # discipline-ok(R5): 直接断言发布工具的异常观测降级入口
+                      self.tool.ota_protocol.RemoteAssetStatus.UNKNOWN)
+
+    def test_run_ota_step_compatibility_and_observation_fail_closed_paths(self):
+        calls = []
+        self.assertEqual(self.tool.run_ota_step(None, "step", "target", ["run"], "action", None,
+                                                lambda: calls.append("legacy")), None)
+        self.assertEqual(calls, ["legacy"])
+        with tempfile.TemporaryDirectory(prefix="ota-observation-") as directory:
+            store = self.tool.ota_protocol.OtaReceiptStore(
+                pathlib.Path(directory) / "ota-receipt.json", {"id": "anchor", "digest": "digest"}, "candidate")
+            store.begin("zip_upload_or_reuse", "target", ["run"], "action")
+            store.finish("zip_upload_or_reuse", candidate_bytes=b"candidate")
+            for observation, message in ((lambda: "bad", "unknown"), (lambda: False, "different")):
+                with self.subTest(message=message), self.assertRaisesRegex(SystemExit, message):
+                    self.tool.run_ota_step(
+                        store, "zip_upload_or_reuse", "target", ["run"], "action", b"candidate",
+                        lambda: self.fail("must not execute"), observation=observation,
+                    )
+            with self.assertRaisesRegex(SystemExit, "没有可验证"):
+                self.tool.run_ota_step(
+                    store, "zip_upload_or_reuse", "target", ["run"], "action", None,
+                    lambda: self.fail("must not execute"),
+                )
+
+    def test_run_ota_step_records_failure_and_preserves_keyboard_interrupt(self):
+        with tempfile.TemporaryDirectory(prefix="ota-failure-") as directory:
+            store = self.tool.ota_protocol.OtaReceiptStore(
+                pathlib.Path(directory) / "ota-receipt.json", {"id": "anchor", "digest": "digest"}, "candidate")
+            step = "zip_upload_or_reuse"
+            with self.assertRaisesRegex(RuntimeError, "operation failed"):
+                self.tool.run_ota_step(store, step, "target", ["run"], "action", b"candidate",
+                                        lambda: (_ for _ in ()).throw(RuntimeError("operation failed")))
+            self.assertEqual(store.value["receipts"][step]["exit_code"], 1)
+
+            interrupt_store = self.tool.ota_protocol.OtaReceiptStore(
+                pathlib.Path(directory) / "interrupt-receipt.json", {"id": "anchor", "digest": "digest"}, "candidate")
+            with self.assertRaises(KeyboardInterrupt):
+                self.tool.run_ota_step(interrupt_store, step, "target", ["run"], "action", b"candidate",
+                                        lambda: (_ for _ in ()).throw(KeyboardInterrupt()))
+            self.assertIsNotNone(interrupt_store.value.get("inflight"))
+
+        with self.assertRaisesRegex(SystemExit, "同时提供"):
+            self.tool.ota_receipt_store(pathlib.Path("/tmp/receipt"), None)
+        with self.assertRaisesRegex(SystemExit, "同时提供"):
+            self.tool.ota_receipt_store(None, pathlib.Path("/tmp/state"))
+        with patch.object(self.tool.ota_protocol, "release_state", create=True) as state:
+            state.validate_frozen.side_effect = ValueError("bad state")
+            with patch.dict(sys.modules, {"release_state": state}):
+                with self.assertRaisesRegex(SystemExit, "身份无效"):
+                    self.tool.ota_receipt_store(pathlib.Path("/tmp/receipt"), pathlib.Path("/tmp/state"))
+
     def test_release_body_readback_mismatch_stops_before_manifest_pointer(self):
         """Release 正文读回不等于签名 notes 时，客户端仍必须停留在上一版清单。"""
         assets, notes = self._workspace()
@@ -820,6 +878,7 @@ class PublishEndToEndTest(SFCase):
             self._publish(assets, notes)
         self.assertIn("Release 发布说明读回不一致", str(got.exception))
         self.assertNotIn(("PUT", "contents"), self.state.log)
+
 
     def test_contents_readback_bytes_stop_before_legacy_manifest(self):
         assets, notes = self._workspace()

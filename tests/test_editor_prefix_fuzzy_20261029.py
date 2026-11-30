@@ -491,9 +491,46 @@ class SeedPrefixCase(SFCase):
     def test_snapshot_of_the_stock_is_not_used_for_the_index_with_the_same_number(self):
         self.assertFalse(self.seeded("sh000001", "sz000001"))
 
+    def test_empty_snapshot_code_never_seeds(self):
+        self.assertFalse(self.seeded("sh600519", ""))
+
     def test_snapshot_of_the_same_security_is_used(self):
         self.assertTrue(self.seeded("sz000001", "sz000001"))
 
     def test_legacy_bare_snapshot_code_is_still_accepted(self):
-        """旧快照里的代码可能没有前缀，不能因为多了这道校验把它们全判成别家的。"""
-        self.assertTrue(self.seeded("sz000001", "000001"))
+        """无歧义的旧裸代码继续兼容；同号有歧义时宁可不预填。"""
+        self.assertTrue(self.seeded("sh600519", "600519"))
+        self.assertFalse(self.seeded("sz000001", "000001"))
+        self.assertFalse(self.seeded("sh000001", "000001"))
+
+    def test_legacy_foreign_market_snapshot_codes_are_still_accepted(self):
+        """港美代码没有 A 股前缀，旧缓存仍按原有同码语义恢复。"""
+        for code in ("hk00700", "usaapl"):
+            with self.subTest(code=code):
+                self.assertTrue(self.seeded(code, code))
+
+    def test_unknown_normalized_codes_require_exact_casefolded_match(self):
+        """归一化失败的港美代码只能按完整代码匹配，不能把不同市场缓存串过来。"""
+        same_code_cases = (
+            (" hk00700 ", "HK00700"),
+            (" usaapl ", "USAAPL"),
+        )
+        for window_code, snapshot_code in same_code_cases:
+            with self.subTest(window_code=window_code, snapshot_code=snapshot_code):
+                self.assertTrue(self.seeded(window_code, snapshot_code))
+        different_code_cases = (
+            ("hk00700", "hk09988"),
+            ("usaapl", "usamsft"),
+            ("hk00700", "usaapl"),
+            ("usaapl", "hk00700"),
+            ("hk00700", "600519"),
+            ("600519", "usaapl"),
+        )
+        for window_code, snapshot_code in different_code_cases:
+            with self.subTest(window_code=window_code, snapshot_code=snapshot_code):
+                self.assertFalse(self.seeded(window_code, snapshot_code))
+
+        """裸代码推断为沪市时，不能拿来预填同号深市的窗口。"""
+        self.assertFalse(self.seeded("sz600519", "600519"))
+        self.assertFalse(self.seeded("600519", "sz600519"))
+        self.assertTrue(self.seeded("600519", "sh600519"))

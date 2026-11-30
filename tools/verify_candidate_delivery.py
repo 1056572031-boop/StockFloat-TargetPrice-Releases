@@ -21,9 +21,12 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "tools"))
-import quality_evidence as evidence
+if __package__:
+    from . import quality_evidence as evidence
+else:
+    sys.path.insert(0, str(ROOT))
+    import importlib
+    evidence = importlib.import_module("tools.quality_evidence")
 HELPER = ROOT / "updater" / "update_helper.sh"
 
 

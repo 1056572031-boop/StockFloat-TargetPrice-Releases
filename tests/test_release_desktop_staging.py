@@ -65,7 +65,7 @@ class ReleaseDesktopStaging(SFCase):
         begin_publish = 'tools/release_state.py begin-publish --state "$RELEASE_STATE"'
         bind_candidate = 'tools/release_evidence.py bind --root "$PROJ" --version "$VERSION"'
         bind_quality = '--quality "$QUALITY_RECORD"'
-        prepared_check = 'tools/release_state.py validate --state "$RELEASE_STATE" --stage candidate_ready'
+        prepared_check = 'tools/release_state.py validate-frozen --root "$PROJ" --state "$RELEASE_STATE" --stage candidate_ready'
         self.assertIn(source_prepared, self.source)
         self.assertIn(bind_candidate, self.source)
         self.assertIn(bind_quality, self.source)

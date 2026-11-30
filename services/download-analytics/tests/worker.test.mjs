@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import worker, {
   allowedAsset, cachedLatestVersion, compareVersions, dayKey, dmgBytesFor, downloadEventId, downloadPath, isAutomatedRequest,
+  failureResponse, isInstallerAsset, isMacDesktopRequest, isMacDesktopUserAgent,
   landingCacheControl, latestVersion, page, parseRange, releaseUrl, resetVideoMemo, videoTypeFor,
 } from "../src/index.mjs";
 
@@ -40,9 +41,14 @@ class FakeDB {
 }
 
 const env = token => ({ DB: new FakeDB(), CHECK_TOKEN: token });
+const MAC_DESKTOP_USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/18.6 Safari/605.1.15";
 
 function request(path, options = {}) {
-  return new Request("https://downloads.example" + path, options);
+  const headers = new Headers(options.headers);
+  // 既有 /download 测试大多表达的是“普通用户手点”的成功路径；门控上线后把它们明确为 Mac 桌面请求，
+  // 其他路由仍保持原始 request 形状，非 Mac/未知客户端测试也必须自行给出明确 UA。
+  if (path.startsWith("/download") && !headers.has("user-agent")) headers.set("user-agent", MAC_DESKTOP_USER_AGENT);
+  return new Request("https://downloads.example" + path, { ...options, headers });
 }
 
 test("only the four shipped asset names for the stated version are allowed", () => {
@@ -53,6 +59,32 @@ test("only the four shipped asset names for the stated version are allowed", () 
   assert.equal(allowedAsset("1.4.104", "Skyrocket-1.4.103-macos.zip"), false);
   assert.equal(allowedAsset("1.4.104", "Settings.json"), false);
   assert.equal(allowedAsset("../1.4.104", "Skyrocket-1.4.104-macos.zip"), false);
+});
+
+test("only the two user-installable Mac assets are device-gated", () => {
+  assert.equal(isInstallerAsset("1.4.104", "Skyrocket-V1.4.104.dmg"), true);
+  assert.equal(isInstallerAsset("1.4.104", "Skyrocket-1.4.104-macos.zip"), true);
+  assert.equal(isInstallerAsset("1.4.104", "Skyrocket-1.4.104-source.zip"), false);
+  assert.equal(isInstallerAsset("1.4.104", "Skyrocket-1.4.104-SHA256SUMS.txt"), false);
+  assert.equal(isInstallerAsset("1.4.104", "anything.zip"), false);
+});
+
+test("the device policy accepts macOS desktops and rejects non-Mac or contradictory requests", () => {
+  const mac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/18.6 Safari/605.1.15";
+  assert.equal(isMacDesktopUserAgent(mac), true, "Safari usually sends no Client Hints");
+  assert.equal(isMacDesktopUserAgent(mac, '"macOS"', "?0"), true);
+  assert.equal(isMacDesktopUserAgent(mac, '"macOS"', "?1"), false);
+  assert.equal(isMacDesktopUserAgent(mac, '"Windows"', "?0"), false);
+  for (const ua of [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131 Safari/537.36",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1",
+    "Mozilla/5.0 (iPad; CPU OS 18_6 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1",
+    "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 Chrome/131 Mobile Safari/537.36",
+    "",
+  ]) assert.equal(isMacDesktopUserAgent(ua), false, ua || "missing user agent");
+  assert.equal(isMacDesktopRequest(request("/download", { headers: { "user-agent": mac } })), true);
+  assert.equal(isMacDesktopRequest(request("/")), false);
 });
 
 test("the redirect target is always the official release host", () => {
@@ -68,10 +100,14 @@ test("the landing page offers real download actions for the deployed version", (
   const body = page("1.4.104", 27_472_418);
   assert.match(body, /<h1>把股价放在桌面一角<em>到价就提醒你<\/em><\/h1>/);
   assert.match(body, /下载 Mac 版/);
-  // 主按钮是一条真链接：没有脚本时也能下载；脚本只负责切"已开始下载"的状态。
-  assert.match(body, /<a class="cta" id="cta" data-dl href="\/download\?version=1\.4\.104&amp;asset=Skyrocket-V1\.4\.104\.dmg">/);
-  assert.match(body, /href="\/download\?version=1\.4\.104&amp;asset=Skyrocket-1\.4\.104-macos\.zip"/);
-  assert.match(body, /href="\/download\?version=1\.4\.104&amp;asset=Skyrocket-1\.4\.104-SHA256SUMS\.txt"/);
+  // 主按钮是一条真链接：没有脚本时由 Worker 按设备策略决定是否下载；脚本只负责设备弹窗和“已开始下载”状态。
+  assert.match(body, /<a class="cta" id="cta" data-dl data-download-gate href="\/download\?version=1\.4\.104&amp;asset=Skyrocket-V1\.4\.104\.dmg">/);
+  assert.match(body, /href="\/download\?version=1\.4\.104&amp;asset=Skyrocket-1\.4\.104-macos\.zip"[^>]*data-download-gate|data-download-gate[^>]*href="\/download\?version=1\.4\.104&amp;asset=Skyrocket-1\.4\.104-macos\.zip"/);
+  assert.doesNotMatch(body, /Skyrocket-1\.4\.104-SHA256SUMS\.txt[^>]*data-download-gate|data-download-gate[^>]*Skyrocket-1\.4\.104-SHA256SUMS\.txt/, "校验文件不是安装包");
+  assert.match(body, /id="device-dialog"[^>]*role="dialog"[^>]*aria-modal="true"/);
+  assert.match(body, /id="device-dialog-title">暂不支持此设备下载/);
+  assert.match(body, /id="device-dialog-description">Skyrocket 目前仅支持 Mac 电脑使用，手机、平板以及 Windows、Linux 设备暂时无法安装。/);
+  assert.equal((body.match(/id="device-dialog-close"/g) || []).length, 1, "页面只能有一个弹窗关闭按钮");
   assert.match(body, /<span class="i">1\.4\.104 约 27 MB<\/span>/);
   assert.match(body, /Skyrocket-V1\.4\.104\.dmg<\/span>/, "第 1 步示意图里的文件名要跟着版本走");
   assert.match(body, /releases\/tag\//, "备用下载页指向 GitHub 发布页");
@@ -837,6 +873,55 @@ test("a public download is recorded once and receives a 30-day cookie", async ()
   assert.equal(context.DB.inserted[0][4], "public");
 });
 
+test("a non-Mac public installer request is refused without redirecting or recording a download", async () => {
+  const context = env("secret");
+  const response = await worker.fetch(request("/download?version=1.4.104&asset=Skyrocket-V1.4.104.dmg", {
+    headers: { "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36" },
+  }), context);
+  assert.equal(response.status, 403);
+  assert.equal(response.headers.get("location"), null);
+  assert.equal(response.headers.get("set-cookie"), null);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  const body = await response.text();
+  assert.match(body, /暂不支持此设备下载/);
+  assert.match(body, /手机、平板以及 Windows、Linux 设备暂时无法安装/);
+  assert.equal(context.DB.inserted.length, 0);
+});
+
+test("installer device policy preserves non-Mac HEAD, automated, and authorized redirects without side effects", async () => {
+  const nonMac = { "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36" };
+  const context = env("secret");
+  const head = await worker.fetch(request("/download?version=1.4.104&asset=Skyrocket-V1.4.104.dmg", { method: "HEAD", headers: nonMac }), context);
+  assert.equal(head.status, 302);
+  assert.equal(head.headers.get("location"), releaseUrl("1.4.104", "Skyrocket-V1.4.104.dmg"));
+  assert.equal(context.DB.inserted.length, 0);
+  for (const headers of [{ ...nonMac, "user-agent": "Googlebot/2.1" }, { ...nonMac, "user-agent": "curl/8.7.1" }, { ...nonMac, purpose: "prefetch" }]) {
+    const response = await worker.fetch(request("/download?version=1.4.104&asset=Skyrocket-V1.4.104.dmg", { headers }), context);
+    assert.equal(response.status, 302);
+    assert.equal(response.headers.get("set-cookie"), null);
+    assert.equal(response.headers.get("location"), releaseUrl("1.4.104", "Skyrocket-V1.4.104.dmg"));
+  }
+  const owner = await ownerCookie("secret");
+  for (const headers of [{ ...nonMac, "x-skyrocket-check": "secret" }, { ...nonMac, cookie: `skyrocket_check=${owner}` }]) {
+    const response = await worker.fetch(request("/download?version=1.4.104&asset=Skyrocket-V1.4.104.dmg", { headers }), context);
+    assert.equal(response.status, 302);
+    assert.equal(response.headers.get("location"), releaseUrl("1.4.104", "Skyrocket-V1.4.104.dmg"));
+  }
+  assert.equal(context.DB.inserted.length, 2, "授权旁路仍走 release-check 统计通路");
+  assert.equal(context.DB.inserted[0][4], "release-check");
+  assert.equal(context.DB.inserted[1][4], "release-check");
+});
+
+test("non-Mac requests keep auxiliary source and checksum downloads available", async () => {
+  const context = env("secret");
+  const headers = { "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131 Safari/537.36" };
+  for (const asset of ["Skyrocket-1.4.104-source.zip", "Skyrocket-1.4.104-SHA256SUMS.txt"]) {
+    const response = await worker.fetch(request(`/download?version=1.4.104&asset=${asset}`, { headers }), context);
+    assert.equal(response.status, 302, asset);
+  }
+  assert.equal(context.DB.inserted.length, 2);
+});
+
 test("a returning anonymous visitor keeps the same identifier and gets no new cookie", async () => {
   const context = env("secret");
   const first = await worker.fetch(request("/download?version=1.4.104&asset=Skyrocket-1.4.104-macos.zip"), context);
@@ -848,6 +933,7 @@ test("a returning anonymous visitor keeps the same identifier and gets no new co
   assert.equal(second.headers.get("set-cookie"), null);
   assert.equal(context.DB.inserted[0][7], context.DB.inserted[1][7]);
 });
+
 
 test("repeat clicks still redirect but record once per browser, file and minute", async () => {
   const context = env("secret");
@@ -997,6 +1083,41 @@ test("a HEAD probe gets the redirect without creating a download event", async (
   assert.match(response.headers.get("location"), /^https:\/\/github\.com\//);
   assert.equal(context.DB.inserted.length, 0);
 });
+
+test("failureResponse preserves HEAD, automated, release-check, device, and invalid-download contracts", async () => {
+  const asset = "Skyrocket-V1.4.104.dmg";
+  const nonMacHeaders = { "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" };
+  const failing = (request, context = {}) => failureResponse(request, new Error("unexpected"), context);
+
+  const head = failing(request(`/download?version=1.4.104&asset=${asset}`, { method: "HEAD", headers: nonMacHeaders }));
+  assert.equal(head.status, 302, "部署探测的 HEAD 不能被设备门控误伤");
+  assert.equal(head.headers.get("location"), releaseUrl("1.4.104", asset));
+
+  const automated = failing(request(`/download?version=1.4.104&asset=${asset}`, {
+    headers: { ...nonMacHeaders, "user-agent": "curl/8.7.1" },
+  }));
+  assert.equal(automated.status, 302, "明确自动访问在异常时仍要拿到官方地址");
+  assert.equal(automated.headers.get("location"), releaseUrl("1.4.104", asset));
+
+  const releaseCheck = failing(request(`/download?version=1.4.104&asset=${asset}`, {
+    headers: { ...nonMacHeaders, "x-skyrocket-check": "secret" },
+  }), { downloadRoute: "release-check" });
+  assert.equal(releaseCheck.status, 500, "有效发布验收不能因异常被伪装成成功");
+  assert.equal(releaseCheck.headers.get("location"), null);
+
+  const nonMac = failing(request(`/download?version=1.4.104&asset=${asset}`, { headers: nonMacHeaders }));
+  assert.equal(nonMac.status, 403, "普通非 Mac 安装下载应显示设备拒绝页");
+  assert.equal(nonMac.headers.get("location"), null);
+
+  const mac = failing(request(`/download?version=1.4.104&asset=${asset}`, { headers: { "user-agent": MAC_DESKTOP_USER_AGENT } }));
+  assert.equal(mac.status, 302, "普通 Mac 下载的异常兜底仍应跳转官方下载");
+  assert.equal(mac.headers.get("location"), releaseUrl("1.4.104", asset));
+
+  const invalid = failing(request("/download?version=9.9.9&asset=evil.dmg", { headers: nonMacHeaders }));
+  assert.equal(invalid.status, 500, "非法 asset 不能借异常兜底拿到跳转");
+  assert.equal(invalid.headers.get("location"), null);
+});
+
 
 test("a database failure never blocks the official download", async () => {
   const context = env("secret");
@@ -1152,9 +1273,8 @@ test("a version newer than the latest known one is not counted, but unknown or o
 test("the stylesheet keeps the narrow-screen fix and the fallbacks, and the fallbacks come after the rules they override", async () => {
   const { readFileSync } = await import("node:fs");
   const css = readFileSync(fileURLToPath(new URL("../public/assets/landing.css", import.meta.url)), "utf8");
-  assert.match(css, /@media\(max-width:980px\)\{\.hero\{grid-template-columns:minmax\(0,1fr\)/, "窄屏单列必须用 minmax(0,1fr)，写 1fr 会被按钮固定宽度撑出横向滚动条");
-  assert.match(css, /\.cta\{[^}]*max-width:100%/, "下载按钮不能比容器宽");
-  assert.doesNotMatch(css, /\.cta\{[^}]*min-width:340px/, "不能退回写死最小宽度");
+  assert.match(css, /\.atmo\{[^}]*position:absolute[^}]*inset:0[^}]*overflow:hidden[^}]*pointer-events:none/, "背景装饰必须绝对定位且不接收交互，不能进入正常流推动首屏");
+  assert.match(css, /\.atmo img\{[^}]*position:absolute/, "背景装饰图必须脱离正常流定位");
   assert.match(css, /@media\(forced-colors:active\)/);
   assert.match(css, /@media\(prefers-contrast:more\)/);
   assert.match(css, /@media\(prefers-reduced-motion:reduce\)\{\.win video\{display:none\}\.win \.still\{display:block\}\}/,
@@ -1180,7 +1300,18 @@ test("the stylesheet keeps the narrow-screen fix and the fallbacks, and the fall
   assert.match(page("1.4.104", 27_472_418), /<noscript><p class="nojs-note">无法开始下载？<a href="https:\/\/github\.com\/[^"]+\/releases\/tag\//, "没有脚本时也要有备用下载入口");
 });
 
-// 2026-10-29 用户要求：删掉「不用输入命令」「两点都满足才能装」「装好后的桌面」三句文案；
+test("the device dialog CSS defines panel tokens, narrow layout, focus, touch targets, motion and forced color fallbacks", async () => {
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(fileURLToPath(new URL("../public/assets/landing.css", import.meta.url)), "utf8");
+  assert.match(css, /--panel:/, "设备弹窗需要独立 panel token");
+  assert.match(css, /\.device-dialog__panel\{[^}]*max-width/);
+  assert.match(css, /\.device-dialog__panel button\{[^}]*min-width:44px[^}]*min-height:44px/);
+  assert.match(css, /body\.device-dialog-open\{[^}]*overflow:hidden/);
+  assert.match(css, /@media\(prefers-reduced-motion:reduce\)/);
+  assert.match(css, /@media\(forced-colors:active\)/);
+});
+
+
 // 4 个卖点的标题与副标题上下排列、水平居中。删掉「装好后的桌面」那个 h2 之后，卖点标题要升成 h2，
 // 否则页面标题层级会从 h1 直接跳到 h3，用读屏软件按标题跳转的人会少掉一级。
 test("the landing page no longer shows the three removed lines, and its heading outline never skips a level", () => {

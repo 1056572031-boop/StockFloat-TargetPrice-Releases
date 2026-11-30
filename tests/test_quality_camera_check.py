@@ -59,3 +59,120 @@ class CameraCheckIdentityTests(SFCase):
         self.assertEqual(result["reason"], "requires-installed-app-identity")
         self.assertEqual(result["bundle_id"], "org.python.python")
         monitor.assert_not_called()
+
+
+class CameraCheckEventLoopTests(SFCase):
+    """Exercise the command orchestration, never hardware or real permission prompts."""
+
+    def run_camera_scenario(self, authorization, times, running, stops):
+        import json
+        from pathlib import Path
+        import tempfile
+        from types import SimpleNamespace
+        from unittest import mock
+
+        import AppKit
+        import Foundation
+        import PyQt6.QtCore
+        import PyQt6.QtWidgets
+        import sf_camera_check
+        import sf_presence
+
+        events = []
+        clock = iter(times)
+        stop_results = iter(stops)
+        callbacks = []
+        bundle = SimpleNamespace(bundleIdentifier=lambda: C.BUNDLE_ID)
+        monitor = SimpleNamespace(
+            state=sf_presence.STATE_RUNNING if running else "idle",
+            frames=7, detect_errors=0,
+            is_starting=lambda: False,
+            request_start=lambda: events.append("start"),
+            request_access_once=lambda: events.append("request"),
+            snapshot=lambda: (1, 123.0),
+            stop=lambda **kwargs: next(stop_results),
+        )
+
+        class Timer:
+            def __init__(self):
+                self.timeout = SimpleNamespace(connect=callbacks.append)
+
+            def setInterval(self, value):
+                events.append(("interval", value))
+
+            def start(self):
+                events.append("timer-start")
+
+            def stop(self):
+                events.append("timer-stop")
+
+            @staticmethod
+            def singleShot(delay, callback):
+                callbacks.insert(0, callback)
+
+        class Application:
+            @staticmethod
+            def instance():
+                return None
+
+            def __init__(self, argv):
+                self.code = None
+
+            def setApplicationName(self, name):
+                events.append(("name", name))
+
+            def setQuitOnLastWindowClosed(self, value):
+                events.append(("quit-last", value))
+
+            def exit(self, code):
+                self.code = code
+
+            def exec(self):
+                request, tick = callbacks
+                request()
+                for _ in range(8):
+                    if self.code is not None:
+                        return self.code
+                    tick()
+                raise AssertionError("camera command did not finish within fixture ticks")
+
+        with tempfile.TemporaryDirectory(prefix="sf_camera_loop_") as directory:
+            output = Path(directory) / "result.json"
+            with mock.patch.object(Foundation, "NSBundle", SimpleNamespace(mainBundle=lambda: bundle)), \
+                    mock.patch.object(PyQt6.QtCore, "QTimer", Timer), \
+                    mock.patch.object(PyQt6.QtWidgets, "QApplication", Application), \
+                    mock.patch.object(AppKit, "NSApp", SimpleNamespace(
+                        activateIgnoringOtherApps_=lambda value: events.append("activate"))), \
+                    mock.patch.object(sf_presence, "FacePresenceMonitor", return_value=monitor), \
+                    mock.patch.object(sf_presence, "camera_access_status", return_value=authorization), \
+                    mock.patch.object(sf_camera_check.time, "monotonic", side_effect=lambda: next(clock)):
+                code = sf_camera_check.main(["--seconds", "1", "--output", str(output)])
+            result = json.loads(output.read_text())
+        return code, result, events
+
+    def test_running_samples_are_written_only_after_camera_stop_completes(self):
+        code, result, events = self.run_camera_scenario(
+            "authorized", [0, 1, 2, 3, 4], True, [False, True])
+        self.assertEqual(code, 0)
+        self.assertEqual(result["status"], "passed")
+        self.assertEqual(result["frames"], 7)
+        self.assertTrue(result["camera_stopped"])
+        self.assertEqual(result["samples"], [{"seconds": 1, "faces": 1}])
+        self.assertIn("timer-stop", events)
+        self.assertIn("request", events)
+
+    def test_denied_permission_finishes_blocked_without_starting_capture(self):
+        code, result, events = self.run_camera_scenario(
+            "denied", [0, 1, 2, 3], False, [True, True])
+        self.assertEqual(code, 2)
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["frames"], 0)
+        self.assertNotIn("start", events)
+
+    def test_capture_start_timeout_and_failed_stop_cannot_report_success(self):
+        code, result, events = self.run_camera_scenario(
+            "authorized", [0, 91, 95, 96], False, [False, False])
+        self.assertEqual(code, 2)
+        self.assertEqual(result["status"], "failed")
+        self.assertFalse(result["camera_stopped"])
+        self.assertIn("start", events)

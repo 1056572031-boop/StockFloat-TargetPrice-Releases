@@ -146,6 +146,17 @@ class ProvenanceCase(SFCase):
                         self.config.write_bytes(original_config)
                         (self.root / "new.py").unlink(missing_ok=True)
 
+    def test_root_and_working_directory_are_independently_bound_to_receipt(self):
+        import copy
+        before = p.snapshot()
+        p.same_run(before, copy.deepcopy(before))
+        for field in ("root", "cwd"):
+            with self.subTest(field=field):
+                changed = copy.deepcopy(before)
+                changed[field] = str(self.root / "different")
+                with self.assertRaisesRegex(p.EvidenceError, "changed " + field):
+                    p.same_run(before, changed)
+
     def test_database_tampering_and_missing(self):
         self.completed()
         db = Path(os.environ["COVERAGE_FILE"])

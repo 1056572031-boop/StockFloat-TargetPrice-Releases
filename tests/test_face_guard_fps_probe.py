@@ -51,7 +51,9 @@ class FpsProbe(SFCase):
         self.monitor = presence.FacePresenceMonitor()
 
     def _apply(self, device):
-        apply_profile(self.monitor, self.session, device)
+        fake_core_media = types.SimpleNamespace(CMTimeMake=lambda value, scale: (value, scale))
+        with mock.patch.dict(sys.modules, {"CoreMedia": fake_core_media}):
+            apply_profile(self.monitor, self.session, device)
         return self.monitor.applied_profile
 
     def _warnings(self):

@@ -20,13 +20,23 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "tools"))
-import quality_evidence as evidence
-import release_state
-import sf_update
-from release_identity import REPO, TAG, MANIFEST_PATH  # noqa: E402
-from sf_constants import DOWNLOAD_REDIRECT_BASE  # noqa: E402
+if __package__:
+    import importlib
+    evidence = importlib.import_module("tools.quality_evidence")
+    release_state = importlib.import_module("tools.release_state")
+    sf_update = importlib.import_module("sf_update")
+    identity = importlib.import_module("tools.release_identity")
+    REPO, TAG, MANIFEST_PATH = identity.REPO, identity.TAG, identity.MANIFEST_PATH
+    DOWNLOAD_REDIRECT_BASE = importlib.import_module("sf_constants").DOWNLOAD_REDIRECT_BASE
+else:
+    sys.path.insert(0, str(ROOT))
+    import importlib
+    evidence = importlib.import_module("tools.quality_evidence")
+    release_state = importlib.import_module("tools.release_state")
+    sf_update = importlib.import_module("sf_update")
+    identity = importlib.import_module("tools.release_identity")
+    REPO, TAG, MANIFEST_PATH = identity.REPO, identity.TAG, identity.MANIFEST_PATH
+    DOWNLOAD_REDIRECT_BASE = importlib.import_module("sf_constants").DOWNLOAD_REDIRECT_BASE
 
 CHECK_KEYCHAIN_SERVICE = "SkyrocketDownloadCheck"
 CHECK_HEADER = "x-skyrocket-check"

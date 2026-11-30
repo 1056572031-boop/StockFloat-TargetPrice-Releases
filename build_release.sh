@@ -91,9 +91,20 @@ if ! mkdir "$LOCK_DIR" 2>/dev/null; then
   mkdir "$LOCK_DIR"
 fi
 printf '%s\n' "$$" > "$LOCK_DIR/pid"
+SESSION_LOCK_PID=""
+SESSION_LOCK_STARTED=""
+release_session_cleanup() {
+  [ -n "$SESSION_LOCK_PID" ] || return 0
+  "$VENV_PY" tools/release_session.py stop-helper --pid "$SESSION_LOCK_PID" \
+    --started-at "$SESSION_LOCK_STARTED" --root "$PROJ" --state "$RELEASE_STATE" || true
+  wait "$SESSION_LOCK_PID" 2>/dev/null || true
+  SESSION_LOCK_PID=""
+  SESSION_LOCK_STARTED=""
+}
 release_lock() {
   # 所有 EXIT 陷阱都会经过这里，所以中途失败时也能看到已完成各步与失败那一步的耗时。
   step_report || true
+  release_session_cleanup
   if [ -f "$LOCK_DIR/pid" ] && [ ! -L "$LOCK_DIR/pid" ] \
     && [ "$(cat "$LOCK_DIR/pid")" = "$$" ]; then
     rm "$LOCK_DIR/pid"
@@ -160,6 +171,13 @@ fi
 
 # 质量记录是发布资格的输入，不应等到 3.75 的昂贵产物核验之后才发现缺失。
 # 发布重试必须显式绑定本轮同源记录；只允许复用已固定候选，不允许用旧记录冒充。
+VERSION="$("$VENV_PY" -c "import sf_constants as c; print(c.APP_VERSION)")"
+echo "== 版本号: v$VERSION =="
+RELEASE_STATE="${SF_RELEASE_STATE:-$PROJ/build/release-state-v${VERSION}.json}"
+RELEASE_EVIDENCE_DIR="$(dirname "$RELEASE_STATE")"
+RELEASE_ANCHOR="$RELEASE_EVIDENCE_DIR/release-anchor.json"
+SNAPSHOT_RECEIPT="$RELEASE_EVIDENCE_DIR/public-snapshot-receipt-v${VERSION}.json"
+RELEASE_REPORT="$RELEASE_STATE.report.json"
 step_begin "质量记录与发布基线校验"
 QUALITY_RECORD="${SF_QUALITY_RECORD:-}"
 if [ -z "$QUALITY_RECORD" ]; then
@@ -185,6 +203,28 @@ if [ -z "${SF_RELEASE_BASELINE:-}" ]; then
   echo "   版本号不能替代真实区间，否则上一版已经发出去的改动会被算进「本轮」。请先 export SF_RELEASE_BASELINE=<上一版发布头>," >&2
   echo "   取法：outputs/release-candidates/v<上一版>/post_release.json 里的 release_source.head" >&2
   exit 1
+fi
+
+# 2026-11-27：质量记录与真实发布基线已经先完成结构校验；从这里开始创建本轮 source_open
+# 状态和 immutable anchor。它位于前置核验/公开快照之前，使失败 receipt 能绑定本轮身份；
+# local-only 不创建发布状态，publish-prepared 复用既有候选状态，prepare-only 走同一 source_open 初始化。
+if [ "$LOCAL_ONLY" -eq 0 ] && [ "$USE_PREPARED" -eq 0 ]; then
+  "$VENV_PY" tools/release_state.py prepare-open --root "$PROJ" --state "$RELEASE_STATE" \
+    --version "$VERSION" --baseline "$SF_RELEASE_BASELINE" \
+    || { echo "!! 本轮发布 anchor/state 初始化失败，拒绝进入前置核验" >&2; exit 1; }
+fi
+if [ "$LOCAL_ONLY" -eq 0 ]; then
+  "$VENV_PY" tools/release_session.py hold-lock --root "$PROJ" --state "$RELEASE_STATE" >/tmp/skyrocket-release-session.$$.log 2>&1 &
+  SESSION_LOCK_PID=$!
+  # `ps -o lstart=` 的前导空格若原样保存，release_session.py 读回时会 strip，
+  # stop-helper 因启动时刻不相等拒绝停锁，EXIT trap 随后的 wait 会永久卡住发布。
+  SESSION_LOCK_STARTED="$(ps -p "$SESSION_LOCK_PID" -o lstart= 2>/dev/null | xargs)"
+  sleep 0.1
+  if ! kill -0 "$SESSION_LOCK_PID" 2>/dev/null || [ -z "$SESSION_LOCK_STARTED" ]; then
+    cat "/tmp/skyrocket-release-session.$$.log" >&2 || true
+    echo "!! 无法取得本轮 anchor session lock，拒绝继续" >&2
+    exit 1
+  fi
 fi
 
 # These checks are read-only and independent. Run them together so a normal
@@ -255,7 +295,9 @@ fi
 # 发布阶段只核验不重做；--skip-tests 是“同一份代码重做 DMG/OTA”，回归关卡本身也被跳过。
 if [ "$LOCAL_ONLY" -eq 0 ] && [ "$USE_PREPARED" -eq 0 ] && [ "$SKIP_TESTS" -eq 0 ]; then
   step_begin "0- 公开快照回归（导出快照副本里跑完整回归）"
-  "$VENV_PY" tools/public_release.py --regress-snapshot || {
+  "$VENV_PY" tools/public_release.py --regress-snapshot \
+    --snapshot-anchor "${RELEASE_ANCHOR:-$PROJ/build/release-anchor.json}" \
+    --evidence-out "${SNAPSHOT_RECEIPT:-$PROJ/build/public-snapshot-receipt-v${VERSION}.json}" || {
     echo "!! 公开快照回归未通过 —— 中止发版（公开 CI 会同样变红）；未移动旧产物" >&2
     echo "!!   若上面写的是「检测到正在运行的正式版」：先退出 Skyrocket 再重跑。" >&2
     exit 1; }
@@ -295,13 +337,8 @@ else
   GATE_STAMP_VALID=1
 fi
 
-# ---- 1) 版本号（唯一来源） ----
+# ---- 1) 版本号与发布状态收口 ----
 step_begin "1 版本号与发布状态初始化"
-VERSION="$("$VENV_PY" -c "import sf_constants as c; print(c.APP_VERSION)")"
-echo "== 版本号: v$VERSION =="
-
-RELEASE_STATE="${SF_RELEASE_STATE:-$PROJ/build/release-state-v${VERSION}.json}"
-RELEASE_REPORT="$RELEASE_STATE.report.json"
 if [ "$LOCAL_ONLY" -eq 0 ]; then
   release_summary() {
     local result=$?
@@ -318,11 +355,12 @@ if [ "$LOCAL_ONLY" -eq 0 ]; then
     exit "$result"
   }
   trap release_summary EXIT
-  if [ "$USE_PREPARED" -eq 1 ]; then
-    "$VENV_PY" tools/release_state.py validate --state "$RELEASE_STATE" --stage candidate_ready
-  else
-    "$VENV_PY" tools/release_state.py prepare-source --state "$RELEASE_STATE" --version "$VERSION"
-  fi
+if [ "$LOCAL_ONLY" -eq 0 ] && [ "$USE_PREPARED" -eq 0 ]; then
+  "$VENV_PY" tools/release_state.py prepare-source --state "$RELEASE_STATE" --version "$VERSION" \
+    --snapshot-receipt "${SNAPSHOT_RECEIPT:-$PROJ/build/public-snapshot-receipt-v${VERSION}.json}"
+elif [ "$LOCAL_ONLY" -eq 0 ]; then
+  "$VENV_PY" tools/release_state.py validate-frozen --root "$PROJ" --state "$RELEASE_STATE" --stage candidate_ready
+fi
 fi
 
 # ---- 2) 上一轮产物改名移走（避免 PyInstaller 批量删除触发拦截）----
@@ -623,6 +661,8 @@ if [ "$LOCAL_ONLY" -eq 0 ]; then
   if [ "$USE_PREPARED" -eq 0 ]; then
     "$VENV_PY" tools/release_state.py candidate --state "$RELEASE_STATE" --version "$VERSION" \
       --app "$PROJ/dist/$APP_BUNDLE" --dmg "$DMG_OUT" --zip "$UPDATE_ZIP" --ota "$UPDATE_JSON"
+  else
+    "$VENV_PY" tools/release_state.py validate-frozen --root "$PROJ" --state "$RELEASE_STATE" --stage candidate_ready
   fi
   RELEASE_LIMITATIONS="${SF_RELEASE_LIMITATIONS:-$PROJ/build/limitations-v${VERSION}.json}"
   RELEASE_OLD_APP="${SF_RELEASE_OLD_APP:-}"
@@ -638,10 +678,13 @@ if [ "$LOCAL_ONLY" -eq 0 ]; then
     --limitations-file "$RELEASE_LIMITATIONS" --old-app "$RELEASE_OLD_APP" \
     --quality "$QUALITY_RECORD" --app "$PROJ/dist/$APP_BUNDLE" --zip "$UPDATE_ZIP" --state "$RELEASE_STATE" \
     || { echo "!! 候选冻结证据未绑定到发布状态，拒绝进入不可逆阶段" >&2; exit 1; }
+  "$VENV_PY" tools/release_state.py ota-preflight --root "$PROJ" --state "$RELEASE_STATE" \
+    --manifest "$UPDATE_JSON" --zip "$UPDATE_ZIP" \
+    || { echo "!! OTA 冻结候选/本地 manifest 绑定核验失败，未知状态拒绝进入外部写入" >&2; exit 1; }
   "$VENV_PY" tools/publish_update_release.py --check-version \
     --manifest "$UPDATE_JSON" \
     || { echo "!! 候选版本低于线上版本或线上版本不可读，未安装、未覆盖桌面、未发布 OTA" >&2; exit 1; }
-  "$VENV_PY" tools/release_state.py begin-publish --state "$RELEASE_STATE" --quality "$QUALITY_RECORD"
+  "$VENV_PY" tools/release_state.py begin-publish --state "$RELEASE_STATE" --quality "$QUALITY_RECORD" --prepared
 fi
 
 # BEGIN publish_desktop_dmg
@@ -772,7 +815,8 @@ mkdir -p "$PUBLIC_ASSET_DIR"
 "$VENV_PY" tools/public_release.py --publish --assets-output "$PUBLIC_ASSET_DIR" \
   || { echo "!! 公开源码或分发资料未齐，拒绝切换 OTA 清单" >&2; exit 1; }
 "$VENV_PY" tools/publish_update_release.py --assets "$UPDATE_ASSET_DIR" \
-  --public-assets "$PUBLIC_ASSET_DIR" --notes "$NOTES_FILE" --resume
+  --public-assets "$PUBLIC_ASSET_DIR" --notes "$NOTES_FILE" \
+  --receipt-store "$RELEASE_EVIDENCE_DIR/ota-receipts.json" --release-state "$RELEASE_STATE" --resume
 echo "   GitHub 发布说明来源: $NOTES_FILE"
 
 # ---- 6.0) 公开下载入口（必须在 OTA 发布与公开发布之后部署并读回） ----

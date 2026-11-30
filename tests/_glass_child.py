@@ -322,21 +322,24 @@ def run_force_top(liquid=False):
     _marker("glass_level_follows", bool(gw.level() == nsw.level()))
     _marker("fixes_first_pass", int(getattr(host, "_top_fixes", 0)))
 
-    # ② 稳态收敛：连续几拍之后，"完整置顶"的次数必须不再增长
-    fixes_after_first = int(getattr(host, "_top_fixes", 0))
-    converged = False
+    # ② 稳态收敛：WindowServer 最多允许一次异步同步补正，之后必须连续三拍不再完整置顶。
+    initial_fixes = int(getattr(host, "_top_fixes", 0))
+    fixes_after_first = initial_fixes
+    stable_passes = 0
     for _ in range(5):
         _app().processEvents()
         host._force_top()  # discipline-ok(R5): 被测对象本身就是 GlassMixin 的私有入口
         now_fixes = int(getattr(host, "_top_fixes", 0))
         if now_fixes == fixes_after_first:
-            converged = True
-            break
-        # 没收敛：再补一拍，看是不是"服务端位置还没跟上"这种一次性的滞后
-        fixes_after_first = now_fixes
-    _marker("steady_state_converged", converged)
+            stable_passes += 1
+        else:
+            fixes_after_first = now_fixes
+            stable_passes = 0
+    _marker("steady_state_converged", stable_passes >= 3)
+    _marker("steady_state_stable_passes", stable_passes)
     _marker("steady_state_logs_nothing", not host.retop)
     _marker("fixes_at_steady", fixes_after_first)
+    _marker("steady_state_extra_fixes", fixes_after_first - initial_fixes)
 
     # ③ 注入真实故障：把玻璃层 orderFront 到内容窗之上
     #    （与 tools/glass_occlusion_probe.py 同一手法），先证明它真的倒了

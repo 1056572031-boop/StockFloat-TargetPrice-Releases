@@ -70,6 +70,13 @@
       "shutdown": "窗口退出流程停止并回收行情线程"
     },
     {
+      "name": "window_lifecycle_state",
+      "owner": "sf_window_lifecycle.py:WindowLifecycleController",
+      "write_scope": "窗口 running、quitting 和 threads_stopped 状态；由生命周期控制器和退出接线按幂等顺序写入",
+      "diagnostic_port": "sf_window_lifecycle.py:diagnostics",
+      "shutdown": "quit() 主路径先标记 quitting，停止部分后台控制器后设置 threads_stopped，再设置 running=False；随后唤醒并等待行情/分时线程。aboutToQuit 可直接进入线程收口；重复进入跳过线程收口主体"
+    },
+    {
       "name": "quote_presentation_state",
       "owner": "sf_quote_presentation.py:QuotePresentationController",
       "write_scope": "主线程展示状态；按切换标的重置并接收最新行情",

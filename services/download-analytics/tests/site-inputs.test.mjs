@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import {
   DEVELOPMENT_BRANCH, SITE_PATHSPEC, assetDrift, cleanBuildEnv, deployProvenanceArgs, dirtySiteInputs,
   dirtyPageInputs, isSiteInput, liveAssetStamps, provenanceProblems, publishedAssetVersion, readbackCacheHit, shipProblems, stampOf, syncVerdict,
-  findPreviewForPage, journalVerdict, pageFingerprint, shouldRetryReadback, sourceDigest, stampOfPage, stampOfTool, toolFingerprint,
+  findPreviewForPage, journalVerdict, reconciliationState, pageFingerprint, shouldRetryReadback, sourceDigest, stampOfPage, stampOfTool, toolFingerprint,
 } from "../site-inputs.mjs";
 
 const SITE = "services/download-analytics";
@@ -355,6 +355,11 @@ test("liveAssetStamps ignores references that are not versioned assets", () => {
 const LOCAL = { "a.js": "0123456789", "b-1_x.svg": "aaaaaaaaaa", "landing.css": "cccccccccc" };
 const NO_DRIFT = { changed: [], onlyLive: [], notYetLive: [] };
 
+test("assetDrift accepts a valid hash inside an inlined CSS url", () => {
+  const html = '<style>.icon{background:url(/assets/app-icon.png?v=0123456789)}</style>';
+  assert.deepEqual(assetDrift({ "app-icon.png": "0123456789" }, html), NO_DRIFT);
+});
+
 test("assetDrift is empty when the page and the local build agree", () => {
   assert.deepEqual(assetDrift(LOCAL, PAGE), NO_DRIFT);
 });
@@ -374,24 +379,25 @@ test("assetDrift matches names exactly and does not see inherited object propert
   assert.deepEqual(assetDrift({}, html), { changed: [], onlyLive: ["constructor", "toString"], notYetLive: [] });
 });
 
-test("assetDrift reports local assets the page does not reference yet as notYetLive", () => {
+test("assetDrift ignores local assets the current page does not reference", () => {
   const local = { ...LOCAL, "new.js": "1111111111", "extra.svg": "2222222222" };
-  assert.deepEqual(assetDrift(local, PAGE), { changed: [], onlyLive: [], notYetLive: ["extra.svg", "new.js"] });
+  assert.deepEqual(assetDrift(local, PAGE), NO_DRIFT,
+    "public/assets 会保留旧页面缓存和未来素材；只对当前页面实际引用的素材对账");
 });
 
-test("landing.css is published for old caches and is never counted as notYetLive", () => {
+test("landing.css and other unreferenced local assets do not create a false drift", () => {
   const withoutCss = `<script src="/assets/a.js?v=0123456789"></script>`;
   assert.deepEqual(assetDrift({ "a.js": "0123456789", "landing.css": "cccccccccc" }, withoutCss), NO_DRIFT, "本地有、页面不引用，不算漂移");
-  assert.deepEqual(assetDrift({ "a.js": "0123456789", "landing.css": "cccccccccc", "other.css": "dddddddddd" }, withoutCss).notYetLive, ["other.css"],
-    "只豁免 landing.css 这一个名字");
+  assert.deepEqual(assetDrift({ "a.js": "0123456789", "landing.css": "cccccccccc", "old-scene.webp": "dddddddddd" }, withoutCss), NO_DRIFT,
+    "旧素材保留在 public/assets 不等于当前页面漏上线");
   assert.deepEqual(assetDrift({ "landing.css": "1111111111" }, `<link href="/assets/landing.css?v=cccccccccc">`).changed, ["landing.css"],
     "页面若真的引用了它，哈希不同仍然是 changed");
 });
 
-test("assetDrift sorts every list and reports all three kinds at once", () => {
+test("assetDrift sorts referenced differences and ignores unreferenced local files", () => {
   const html = `<i src="/assets/z.js?v=0000000000"><i src="/assets/m.js?v=1111111111"><i src="/assets/live-b.js?v=3333333333"><i src="/assets/live-a.js?v=4444444444">`;
   const local = { "z.js": "9999999999", "m.js": "8888888888", "y.js": "5555555555", "b.js": "6666666666" };
-  assert.deepEqual(assetDrift(local, html), { changed: ["m.js", "z.js"], onlyLive: ["live-a.js", "live-b.js"], notYetLive: ["b.js", "y.js"] });
+  assert.deepEqual(assetDrift(local, html), { changed: ["m.js", "z.js"], onlyLive: ["live-a.js", "live-b.js"], notYetLive: [] });
 });
 
 const aligned = { drift: NO_DRIFT, fingerprint: FP };
@@ -439,6 +445,21 @@ test("an asset referenced with two different stamps is drift even when one of th
     assert.deepEqual(assetDrift({ "a.js": local }, html).changed, ["a.js"],
       `页面上同一素材的两个戳不一致，本地哈希 ${local} 与其中一个相等也不能算一致`);
   }
+});
+
+test("an invalid version stamp still reports an asset missing from the local build as onlyLive", () => {
+  const html = '<script src="/assets/missing.js?v=ABCDEFABCD"></script>';
+  assert.deepEqual(assetDrift({}, html), { changed: [], onlyLive: ["missing.js"], notYetLive: [] });
+});
+
+test("a version stamp must end after exactly ten lowercase hexadecimal characters", () => {
+  const html = '<script src="/assets/a.js?v=0123456789g"></script>';
+  assert.deepEqual(assetDrift({ "a.js": "0123456789" }, html), { changed: [], onlyLive: [], notYetLive: ["a.js"] });
+});
+
+test("same asset with a valid and invalid stamp still reports drift", () => {
+  const html = '<script src="/assets/a.js?v=0123456789"></script><script src="/assets/a.js?v=invalid"></script>';
+  assert.deepEqual(assetDrift({ "a.js": "0123456789" }, html), { changed: [], onlyLive: [], notYetLive: ["a.js"] });
 });
 
 test("a stamp followed by more hex digits is not a ten-character stamp", () => {
@@ -514,6 +535,12 @@ test("a preview is matched by page content only, never by tooling", () => {
   assert.equal(findPreviewForPage(previews, FP)?.id, previews[0].id, "页面内容相同就命中，工具不同不影响");
   assert.equal(findPreviewForPage(previews, "0123456789abcdea"), null);
   assert.throws(() => findPreviewForPage(previews, ""), /page fingerprint/);
+});
+
+test("reconciliation uses the live deployment id before deciding whether a pending ship switched", () => {
+  const pending = { phase: "pending", previous_deployment_id: "previous" };
+  assert.equal(reconciliationState([pending], "current").state, "interrupted-after-switch");
+  assert.equal(reconciliationState([pending], "previous").state, "interrupted-before-switch");
 });
 
 test("journalVerdict distinguishes an unfinished deploy before and after the switch, and reports outside changes", () => {

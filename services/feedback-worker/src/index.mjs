@@ -24,6 +24,10 @@ export const LEASE_MS = 120000;
 export const PUBLISH_DEADLINE_MS = 100000;
 // 单个来源每天最多的请求数。全局额度被一个来源灌满，别的用户当天就全部失败。
 export const CLIENT_DAILY_LIMIT = 30;
+export const ADMIN_AUTH_CLIENT_LIMIT = 5;
+export const ADMIN_AUTH_GLOBAL_LIMIT = 100;
+export const ADMIN_AUTH_TOKEN_MIN_LENGTH = 32;
+export const ADMIN_AUTH_TOKEN_MAX_LENGTH = 4096;
 export const CASE_PRUNE_AT = 900;
 export const RETENTION_DAYS = 30;
 export const RETENTION_MS = RETENTION_DAYS * 24 * 60 * 60 * 1000;
@@ -31,7 +35,7 @@ export const AUTO_RETENTION_CAPABILITY = 'auto-delete-v1';
 // 每天最多退还多少次全局额度。退款让垃圾请求不再烧光当天额度，但每次退款都是一笔数据库写入；
 // 不设上限的话，换着来源地址发垃圾包的人能无限放大写入。超过上限就不再退，回到“垃圾也占额度”的保守行为。
 export const REFUND_DAILY_LIMIT = 500;
-// 这几个阶段失败说明请求本身有问题或者还没真正开始处理，不属于服务端的错，也不该替来源退额度。
+// 管理认证计数与反馈上传额度隔离；用完后所有凭据均须等到 UTC 次日。
 const CLIENT_SIDE_PHASES = ['headers', 'budget', 'body'];
 
 function secondsToUtcMidnight() {
@@ -785,10 +789,48 @@ export async function pruneExpiredCases(env, store, now = Date.now()) {
 
 function type(error) { return error?.constructor?.name || 'Error'; }
 
-function adminTokenMatches(request, env) {
+// Cloudflare Workers provides crypto.subtle.timingSafeEqual. The local test
+// runtime does not, so use a fixed-size XOR fallback there; production prefers
+// the platform primitive and never returns early on a length mismatch.
+function constantTimeCredentialEqual(actual, expected) {
+  const maxLength = ADMIN_AUTH_TOKEN_MAX_LENGTH + 7;
+  const left = new Uint8Array(maxLength);
+  const right = new Uint8Array(maxLength);
+  const encodedLeft = new TextEncoder().encode(actual);
+  const encodedRight = new TextEncoder().encode(expected);
+  if (encodedLeft.length > maxLength || encodedRight.length > maxLength) return false;
+  left.set(encodedLeft);
+  right.set(encodedRight);
+  if (typeof crypto.subtle.timingSafeEqual === 'function') {
+    return crypto.subtle.timingSafeEqual(left, right) && encodedLeft.length === encodedRight.length;
+  }
+  let difference = encodedLeft.length ^ encodedRight.length;
+  for (let index = 0; index < maxLength; index++) difference |= left[index] ^ right[index];
+  return difference === 0;
+}
+
+export async function adminTokenMatches(request, env) {
   const expected = env.FEEDBACK_ADMIN_DELETE_TOKEN;
-  return typeof expected === 'string' && expected.length >= 32
-    && request.headers.get('Authorization') === 'Bearer ' + expected;
+  if (!env.DB || typeof expected !== 'string' || /[\r\n]/.test(expected)) return 'unavailable';
+  const expectedBytes = new TextEncoder().encode(expected).length;
+  if (expectedBytes < ADMIN_AUTH_TOKEN_MIN_LENGTH || expectedBytes > ADMIN_AUTH_TOKEN_MAX_LENGTH) return 'unavailable';
+  const source = request.headers.get('CF-Connecting-IP') || 'unknown';
+  const day = new Date().toISOString().slice(0, 10);
+  try {
+    const key = `${day}:admin-auth:${(await digest(new TextEncoder().encode(day + '|' + source))).slice(0, 24)}`;
+    const row = await env.DB.prepare(`INSERT INTO budget(day, requests) VALUES (?, 1)
+      ON CONFLICT(day) DO UPDATE SET requests=requests+1 WHERE requests<? RETURNING requests`)
+      .bind(key, ADMIN_AUTH_CLIENT_LIMIT).first();
+    if (!row) return 'rate_limited';
+    const global = await env.DB.prepare(`INSERT INTO budget(day, requests) VALUES (?, 1)
+      ON CONFLICT(day) DO UPDATE SET requests=requests+1 WHERE requests<? RETURNING requests`)
+      .bind(day + ':admin-auth-global', ADMIN_AUTH_GLOBAL_LIMIT).first();
+    if (!global) return 'rate_limited';
+    const supplied = request.headers.get('Authorization') || '';
+    return constantTimeCredentialEqual(supplied, 'Bearer ' + expected) ? 'ok' : 'denied';
+  } catch {
+    return 'unavailable';
+  }
 }
 
 export class GitHubStore {
@@ -967,9 +1009,19 @@ export default {
       headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...extra } });
     if (request.method === 'GET' && url.pathname === '/health') return json({ ready: Boolean(configured), protocol: 1,
       payloadVersions: [1, 2, 3], maxUploadBytes: MAX_UPLOAD, freeOnly: true });
+    if (request.method === 'GET' && url.pathname === '/v1/admin/auth' && !url.search) {
+      const authentication = await adminTokenMatches(request, env);
+      if (authentication === 'unavailable') return json({ error: 'admin_auth_unavailable' }, 503);
+      if (authentication === 'rate_limited') return json({ error: 'admin_auth_rate_limited' }, 429, { 'Retry-After': String(secondsToUtcMidnight()) });
+      return authentication === 'ok' ? json({ authenticated: true, probe: 'admin-delete-v1' })
+        : json({ error: 'admin_unauthorized' }, 401);
+    }
     const adminCase = /^\/v1\/admin\/feedback\/([a-f0-9]{32})$/.exec(url.pathname);
     if (request.method === 'DELETE' && adminCase && !url.search) {
-      if (!adminTokenMatches(request, env)) return json({ error: 'admin_unauthorized' }, 401);
+      const authentication = await adminTokenMatches(request, env);
+      if (authentication === 'unavailable') return json({ error: 'admin_auth_unavailable' }, 503);
+      if (authentication === 'rate_limited') return json({ error: 'admin_auth_rate_limited' }, 429, { 'Retry-After': String(secondsToUtcMidnight()) });
+      if (authentication !== 'ok') return json({ error: 'admin_unauthorized' }, 401);
       if (!configured) return json({ error: 'receiver_not_ready' }, 503);
       try {
         const token = await installationToken(env, fetch, Date.now() + PUBLISH_DEADLINE_MS);

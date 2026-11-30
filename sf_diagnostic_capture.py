@@ -261,9 +261,9 @@ def prepare_diagnostics(window, temp_out, sources: DiagnosticSources, *,
             "minute_failures": _field("minute_failures",
                                         lambda: int(getattr(window, "_minute_fail", 0) or 0)),
             "quote_thread_alive": _field("quote_thread_alive", lambda: bool(
-                getattr(window, "_quote_thread", None) and window._quote_thread.is_alive())),
+                window.quote_runtime_diagnostics().get("quote_alive", False)), False),
             "minute_thread_alive": _field("minute_thread_alive", lambda: bool(
-                getattr(window, "_minute_thread", None) and window._minute_thread.is_alive())),
+                window.quote_runtime_diagnostics().get("minute_alive", False)), False),
             "minimized": bool(getattr(window, "_minimized", False)),
             "trading_time": _field("trading_time", lambda: bool(window._is_trading_time())),
             "update_checking": bool(getattr(window, "_update_checking", False)),
