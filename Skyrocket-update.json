@@ -2,19 +2,19 @@
   "schema": 1,
   "channel": "stable",
   "stage": "beta",
-  "version": "1.4.120",
-  "release_sequence": 1,
-  "published_at": "2026-11-26T01:27:46Z",
+  "version": "1.4.121",
+  "release_sequence": 2,
+  "published_at": "2026-11-30T12:21:56Z",
   "bundle_id": "com.skyrocket.app",
   "app_name": "Skyrocket.app",
-  "notes": "1. 更新过程中重新检查更新，不会再让旧提示误操作当前下载。\n2. 分时图的实时价格与最后一个分钟点保持连接，行情变化时走势显示更连贯。\n3. 自动隐藏功能遇到摄像头暂时无法停止或重启时，会先完成上一轮收口，减少重复占用。\n4. 本机撤回尚未确认送达的反馈资料时，中断后可以继续重试；已经发送的资料不会因此从线上删除。",
+  "notes": "1. 更新下载和安装流程更可靠，遇到中断或异常时更容易继续或恢复。\n2. 修复指数分时图偶尔被错误成交数据拉偏的问题，走势和纵轴显示更可靠；不会把未来时间的行情误当成当前行情。\n3. 反馈资料的保留和清理更清楚，减少重复提交、误删和清理不完整的问题。\n4. 下载页面和安装包校验更严格，降低下载到不适用文件或来源不明文件的风险。",
   "archive": {
-    "url": "https://github.com/1056572031-boop/StockFloat-TargetPrice-Releases/releases/download/版本更新/Skyrocket-1.4.120-macos.zip",
-    "size": 27299143,
-    "sha256": "8695f7c2aa9db8beca60a3c876b7226984fde3ac09029769328a02cd596ccb6b"
+    "url": "https://github.com/1056572031-boop/StockFloat-TargetPrice-Releases/releases/download/版本更新/Skyrocket-1.4.121-macos.zip",
+    "size": 27303083,
+    "sha256": "35f2f2c91ffa879a46259b7ae49c75d5acd9246bf52da6137de5f8266381cd4a"
   },
   "signature": {
     "algorithm": "ed25519",
-    "value": "DEnsP2U7Of7OITx/GKJFnWVfWOJ9lXw9vwxECt/d1oVmDCaxm49Q+xW6zpRsKuGeoMqzj+3X1nP6B8vK9N9IAQ=="
+    "value": "ksY+ZOHHRRliZcexq72HGLXhLIj7AG+HdU9xXXjJAVtuWnwipDjft30vj2FakOxl87EwIRD15Cn7Hw/I7hoMAA=="
   }
 }
