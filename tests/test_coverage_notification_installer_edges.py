@@ -15,6 +15,8 @@ import types
 import unittest
 from unittest import mock
 
+from PyQt6.QtGui import QImage
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
@@ -68,12 +70,112 @@ class InstallerMetadataEdges(SFCase):
         path = pathlib.Path(tempfile.mkstemp(suffix=".command")[1])
         self.addCleanup(path.unlink, missing_ok=True)
         with mock.patch.object(installer_icon, "check_icon", return_value=(True, "图标已读回")), \
-                mock.patch.object(installer_icon, "extension_hidden", return_value=False), \
+                mock.patch.object(installer_icon, "finder_info_extension_hidden", return_value=False), \
                 mock.patch.object(installer_icon, "displayed_name", return_value=path.name), \
                 mock.patch.object(installer_icon, "HIDE_EXTENSION_IN_VOLUME", False):
             ok, note = installer_icon.check(path)
         self.assertFalse(ok)
-        self.assertIn(".command", note)
+        self.assertIn("FinderInfo", note)
+
+    def test_check_accepts_hidden_finder_info_when_system_still_shows_extension(self):
+        path = pathlib.Path(tempfile.mkstemp(suffix=".command")[1])
+        self.addCleanup(path.unlink, missing_ok=True)
+        with mock.patch.object(installer_icon, "check_icon", return_value=(True, "图标已读回")), \
+                mock.patch.object(installer_icon, "finder_info_extension_hidden", return_value=True), \
+                mock.patch.object(installer_icon, "extension_hidden", return_value=False), \
+                mock.patch.object(installer_icon, "displayed_name", return_value=path.name):
+            ok, note = installer_icon.check(path)
+        self.assertTrue(ok, note)
+        self.assertIn("系统显示名仍为", note)
+
+    def test_self_test_accepts_hidden_finder_info_when_system_keeps_extension_visible(self):
+        with mock.patch.object(installer_icon, "displayed_name", side_effect=lambda path: pathlib.Path(path).name):
+            self.assertEqual(installer_icon.self_test(), 0)
+    def test_self_test_reports_missing_finder_info_in_accepted_s2_case(self):
+        calls = 0
+
+        def check(_path):
+            nonlocal calls
+            calls += 1
+            return (True, "图标已读回") if calls == 2 else (False, "FinderInfo 拒绝")
+
+        with mock.patch.object(installer_icon, "check", side_effect=check), \
+                mock.patch.object(installer_icon, "finder_info_extension_hidden", return_value=False):
+            self.assertEqual(installer_icon.self_test(), 1)
+
+    def test_self_test_reports_unexpected_display_name_in_accepted_s2_case(self):
+        calls = 0
+
+        def check(_path):
+            nonlocal calls
+            calls += 1
+            return (True, "图标已读回") if calls == 2 else (False, "FinderInfo 拒绝")
+
+        with mock.patch.object(installer_icon, "check", side_effect=check), \
+                mock.patch.object(installer_icon, "finder_info_extension_hidden", return_value=True), \
+                mock.patch.object(installer_icon, "displayed_name", return_value="unexpected-name"):
+            self.assertEqual(installer_icon.self_test(), 1)
+
+    def test_self_test_reports_only_icon_fixture_that_passes_check(self):
+        calls = 0
+
+        def check(_path):
+            nonlocal calls
+            calls += 1
+            return (True, "图标已读回") if calls == 5 else (False, "FinderInfo 拒绝")
+
+        with mock.patch.object(installer_icon, "check", side_effect=check):
+            self.assertEqual(installer_icon.self_test(), 1)
+
+    def test_draw_and_png_encoding_produce_a_real_transparent_icon_frame(self):
+        image = installer_icon.draw(64)
+        self.assertIsInstance(image, QImage)
+        self.assertEqual((image.width(), image.height()), (64, 64))
+        self.assertGreater(image.pixelColor(32, 32).alpha(), 0)
+        payload = installer_icon._png_of(image)  # discipline-ok(R5): tested PNG bridge for installer icon
+        self.assertTrue(payload.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(installer_icon.volume_displayed_name("一键安装.command"), "一键安装")
+        self.assertEqual(installer_icon.volume_displayed_name("README"), "README")
+
+    def test_apply_icon_uses_workspace_result_as_the_fail_closed_boundary(self):
+        path = pathlib.Path(tempfile.mkstemp(suffix=".command")[1])
+        self.addCleanup(path.unlink, missing_ok=True)
+        workspace = mock.Mock()
+        workspace.setIcon_forFile_options_.return_value = True
+        appkit = types.ModuleType("AppKit")
+        appkit.NSWorkspace = types.SimpleNamespace(sharedWorkspace=lambda: workspace)
+        with mock.patch.dict(sys.modules, {"AppKit": appkit}), \
+                mock.patch.object(installer_icon, "_nsimage", return_value="fixture-image"):
+            installer_icon.apply_icon(path)
+        workspace.setIcon_forFile_options_.assert_called_once_with("fixture-image", str(path), 0)
+
+        workspace.setIcon_forFile_options_.return_value = False
+        with mock.patch.dict(sys.modules, {"AppKit": appkit}), \
+                mock.patch.object(installer_icon, "_nsimage", return_value="fixture-image"):
+            with self.assertRaisesRegex(RuntimeError, "setIcon"):
+                installer_icon.apply_icon(path)
+
+    def test_icon_readback_rejects_missing_empty_wrong_and_accepts_matching_signatures(self):
+        missing = pathlib.Path(tempfile.gettempdir()) / "no-such-installer.command"
+        self.assertFalse(installer_icon.check_icon(missing)[0])
+
+        path = pathlib.Path(tempfile.mkstemp(suffix=".command")[1])
+        self.addCleanup(path.unlink, missing_ok=True)
+        with mock.patch.object(installer_icon, "read_back_signature", return_value=b""):
+            self.assertFalse(installer_icon.check_icon(path)[0])
+        with mock.patch.object(installer_icon, "read_back_signature", return_value=b"abc"), \
+                mock.patch.object(installer_icon, "expected_signature", return_value=b""):
+            self.assertFalse(installer_icon.check_icon(path)[0])
+        with mock.patch.object(installer_icon, "read_back_signature", return_value=bytes([255]) * 64), \
+                mock.patch.object(installer_icon, "expected_signature", return_value=bytes([0]) * 64):
+            ok, note = installer_icon.check_icon(path)
+        self.assertFalse(ok)
+        self.assertIn("色差", note)
+        with mock.patch.object(installer_icon, "read_back_signature", return_value=bytes([9]) * 64), \
+                mock.patch.object(installer_icon, "expected_signature", return_value=bytes([10]) * 64):
+            ok, note = installer_icon.check_icon(path)
+        self.assertTrue(ok)
+        self.assertIn("Finder 读回", note)
 
 
 class NotificationClickLifecycle(SFCase):

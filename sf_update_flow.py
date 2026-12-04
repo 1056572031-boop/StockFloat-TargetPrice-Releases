@@ -579,6 +579,33 @@ class _ForcedUpdateFlowController:
             "install": {"status": None, "rollback_reason": None},
         }
 
+
+
+def check_outcome(update, error):
+    """检查结果标签：error / new / latest。序号协议下拿到清单不等于有新版。
+
+    有发布序号时与 sf_update_policy 同一口径：只有判成 UP_TO_DATE 才记 latest，
+    回退、替换、提示、预下载、强制都会给用户动作，一律记 new。
+    """
+    if error is not None:
+        return "error"
+    if update is None:
+        return "latest"
+    try:
+        from sf_constants import APP_VERSION, RELEASE_SEQUENCE
+        sequence = getattr(update, "release_sequence", None)
+        if sequence is not None:
+            decision = sf_update_policy.evaluate(PolicyInput(
+                local_version=APP_VERSION, local_sequence=RELEASE_SEQUENCE,
+                live_version=update.version, live_sequence=sequence,
+                package_ready=False, manifest_verified_this_session=True))
+            return "latest" if decision.state is PolicyState.UP_TO_DATE else "new"
+        import sf_update
+        return "new" if sf_update.is_newer(update.version, APP_VERSION) else "latest"
+    except Exception:
+        return "new"
+
+
 def _safe_error(error):
     """Keep error evidence useful without exporting paths, URLs, or credentials."""
     text = str(error or "")[:200]
@@ -724,10 +751,9 @@ class _LegacyUpdateFlowController:
     def record_checked(self, host, manual, update, error):
         """记录检查结果，并统一处理失败计数和成功后的退避收口。"""
         started = getattr(host, "_update_last_check_at", 0.0) or 0.0
+        outcome = check_outcome(update, error)
         self.log("update check done: asked=%s result=%s elapsed=%.1fs"
-                 % ("manual" if manual else "auto",
-                    "error" if error is not None else
-                    ("new" if update is not None else "latest"),
+                 % ("manual" if manual else "auto", outcome,
                     (time.time() - started) if started else -1.0))
         # 诊断留痕（runtime.json 的 update_last_result）：asked/result/elapsed 与
         # 远端版本、阶段此前只活在上面这行会被轮转挤掉的日志里 —— "点了没反应"
@@ -735,8 +761,7 @@ class _LegacyUpdateFlowController:
         try:
             host._update_last_result = {
                 "asked": "manual" if manual else "auto",
-                "outcome": ("error" if error is not None
-                            else ("new" if update is not None else "latest")),
+                "outcome": outcome,
                 "elapsed_sec": round(time.time() - started, 1) if started else None,
                 "remote_version": (getattr(update, "version", "") or ""
                                    if update is not None else ""),

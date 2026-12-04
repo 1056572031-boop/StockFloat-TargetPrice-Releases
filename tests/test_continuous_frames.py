@@ -12,6 +12,7 @@ from unittest import mock
 
 from tests._base import SFCase
 from tools import continuous_frames as cf
+from tools import test_runner as runner
 
 
 def fixture():
@@ -419,6 +420,11 @@ class ContinuousFrameLifecycle(SFCase):
                 capture.stop()
             popen.return_value.kill.assert_called_once()
 
+    def test_native_pixel_engine_has_budget_for_real_helper(self):
+        method = type(self).test_native_pixel_engine_has_real_positive_and_negative_controls
+        self.assertEqual(method._sf_timeout, 180.0)  # discipline-ok(R5): ScreenCaptureKit自检必须比内部30秒命令预算多留收尾时间。
+
+    @runner.test_timeout(180.0)
     def test_native_pixel_engine_has_real_positive_and_negative_controls(self):
         if sys.platform != "darwin":
             self.skipTest("ScreenCaptureKit helper requires macOS; pure timestamp rules still ran")

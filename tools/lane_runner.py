@@ -396,7 +396,7 @@ def _plan_checks(tmp: Path) -> dict[str, bool]:
         "权重文件正常能读": good == {"a": 1.5},
         "进度计数认 ok/FAIL/skipped/ERROR": done_count(log) == 4,
         "读不到日志时进度为 0": done_count(tmp / "missing.log") == 0,
-        "自动车道数在 1 到上限之间": 1 <= auto_lanes() <= MAX_LANES,
+        "自动车道数在 1 到上限之间": 1 <= auto_lanes(mods, {}) <= MAX_LANES,
         "工作量推导在实测形状上取 6 条": choose_lanes(
             dict({name: 10 for name in SERIAL_CORE}, **{"f%03d" % i: 10 for i in range(124)}),
             dict({name: (170.0 if name == "test_update_helper" else 40.0) for name in SERIAL_CORE},

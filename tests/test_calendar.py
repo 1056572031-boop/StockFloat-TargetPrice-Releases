@@ -194,18 +194,18 @@ class TestBackgroundFetch(_CalendarTestBase):
                          datetime.date(2027, 1, 4))
 
     def test_degrade_before_warm(self):
-        """缓存未就绪时降级为「仅按周末判断」，不报错。"""
-        self.assertFalse(sf_calendar.is_holiday(datetime.date(2027, 1, 1)))
-        self.assertEqual(sf_calendar.next_trading_day(datetime.date(2026, 12, 31)),
-                         datetime.date(2027, 1, 1))
+        """尚未内置的未来年份在缓存未就绪时仍按周末降级。"""
+        self.assertFalse(sf_calendar.is_holiday(datetime.date(2028, 1, 3)))
+        self.assertEqual(sf_calendar.next_trading_day(datetime.date(2027, 12, 31)),
+                         datetime.date(2028, 1, 3))
 
     def test_future_weekday_is_unconfirmed_until_official_calendar_arrives(self):
-        """目标价不能将未来工作日缓存缺失误判为已确认交易日。"""
-        self.assertIsNone(sf_calendar.is_trading_day_confirmed(datetime.date(2027, 1, 1)))
-        sf_calendar._fetched_months.add("2027-01")
+        """目标价不能将非内置未来工作日缓存缺失误判为已确认交易日。"""
+        self.assertIsNone(sf_calendar.is_trading_day_confirmed(datetime.date(2028, 1, 3)))
+        sf_calendar._fetched_months.add("2028-01")
         # 已同步月份的最终结论必须使用官方休市结果，而非此前的降级缓存。
         with mock.patch.object(sf_calendar, "is_holiday", return_value=True):
-            self.assertFalse(sf_calendar.is_trading_day_confirmed(datetime.date(2027, 1, 1)))
+            self.assertFalse(sf_calendar.is_trading_day_confirmed(datetime.date(2028, 1, 3)))
 
     def test_sync_status_transitions_without_network_on_read(self):
         """状态查询只读且不阻塞；后台完成后由 syncing 转为 ready。"""
@@ -339,46 +339,133 @@ class TestPrefetch(_CalendarTestBase):
 
 
 class TestFutureHolidayRouting(_CalendarTestBase):
-    """R43：2027+ 休市日必须被 market_status / _is_trading_time 识别。
-
-    此前 sf_quote 只用内置 2026 TRADING_HOLIDAYS，2027 春节会被误判为交易日；
-    v1.2.80 改为统一走 sf_calendar.is_holiday（未来月表走缓存、不在调用线程发网络）。
-    """
+    """R43：在线未来月表必须被 market_status / _is_trading_time 识别。"""
 
     @staticmethod
-    def _fake_2027_02(*_a, **_k):
-        # 2027 春节（假想休市日）+ 正常工作日
-        rows = [{"jyrq": "2027-02-17", "jybz": "0"},
-                {"jyrq": "2027-02-18", "jybz": "0"},
-                {"jyrq": "2027-02-09", "jybz": "1"}]
+    def _fake_2028_02(*_a, **_k):
+        rows = [{"jyrq": "2028-02-17", "jybz": "0"},
+                {"jyrq": "2028-02-18", "jybz": "0"},
+                {"jyrq": "2028-02-09", "jybz": "1"}]
         return json.dumps({"data": rows})
 
     def test_is_holiday_future_via_cache(self):
         with mock.patch.object(sf_calendar, "http_get",
-                               side_effect=self._fake_2027_02):
-            sf_calendar._ensure_month("2027-02")
-        self.assertTrue(sf_calendar.is_holiday(datetime.date(2027, 2, 17)))
-        self.assertFalse(sf_calendar.is_holiday(datetime.date(2027, 2, 9)))
+                               side_effect=self._fake_2028_02):
+            sf_calendar._ensure_month("2028-02")
+        self.assertTrue(sf_calendar.is_holiday(datetime.date(2028, 2, 17)))
+        self.assertFalse(sf_calendar.is_holiday(datetime.date(2028, 2, 9)))
 
     def test_quote_routing_sees_future_holiday(self):
         with mock.patch.object(sf_calendar, "http_get",
-                               side_effect=self._fake_2027_02):
-            sf_calendar._ensure_month("2027-02")
+                               side_effect=self._fake_2028_02):
+            sf_calendar._ensure_month("2028-02")
         import sf_quote
         tz = datetime.timezone(datetime.timedelta(hours=8))
-        # 春节当天 10:00 → 应判为休市（非交易时段）
         self.assertFalse(sf_quote._is_trading_time(
-            datetime.datetime(2027, 2, 17, 10, 0, tzinfo=tz)))
-        # 普通交易日 10:00 → 应判为交易中
+            datetime.datetime(2028, 2, 17, 10, 0, tzinfo=tz)))
         self.assertTrue(sf_quote._is_trading_time(
-            datetime.datetime(2027, 2, 9, 10, 0, tzinfo=tz)))
-        # market_status 文案也应是「休市」
+            datetime.datetime(2028, 2, 9, 10, 0, tzinfo=tz)))
         self.assertEqual(sf_quote.market_status(
-            datetime.datetime(2027, 2, 17, 10, 0, tzinfo=tz))[0], "休市")
+            datetime.datetime(2028, 2, 17, 10, 0, tzinfo=tz))[0], "休市")
 
 
-if __name__ == "__main__":
-    unittest.main()
+class TestCalendar2027Builtin(_CalendarTestBase):
+    HOLIDAY_RANGES_2027 = (
+        ("2027-01-01", "2027-01-03"),
+        ("2027-02-05", "2027-02-13"),
+        ("2027-04-03", "2027-04-05"),
+        ("2027-05-01", "2027-05-05"),
+        ("2027-06-09", "2027-06-09"),
+        ("2027-09-15", "2027-09-15"),
+        ("2027-10-01", "2027-10-07"),
+    )
+    HOLIDAY_COUNT_2027 = 29
+
+    @classmethod
+    def holidays_2027(cls):
+        days = set()
+        for start, end in cls.HOLIDAY_RANGES_2027:
+            current = datetime.date.fromisoformat(start)
+            final = datetime.date.fromisoformat(end)
+            while current <= final:
+                days.add(current.isoformat())
+                current += datetime.timedelta(days=1)
+        return days
+
+
+    JANUARY_FOURTH = datetime.date.fromisoformat("2027-01-04")
+    NEW_YEAR_DAY = datetime.date.fromisoformat("2027-01-01")
+    EXPECTED_TRADING_DAY = True
+    EXPECTED_CLOSED_DAY = False
+
+    def test_2027_holidays_are_closed_before_online_calendar_arrives(self):
+        expected = self.holidays_2027()
+        self.assertEqual(len(expected), self.HOLIDAY_COUNT_2027)
+        with mock.patch.object(sf_calendar, "_warm_async") as warm:
+            actual = {day for day in expected
+                      if sf_calendar.is_holiday(datetime.date.fromisoformat(day))}
+        self.assertEqual(actual, expected)
+        warm.assert_called()
+
+    def test_builtin_year_never_returns_unconfirmed(self):
+        self.assertIs(sf_calendar.is_trading_day_confirmed(self.JANUARY_FOURTH),
+                      self.EXPECTED_TRADING_DAY)
+        self.assertIs(sf_calendar.is_trading_day_confirmed(self.NEW_YEAR_DAY),
+                      self.EXPECTED_CLOSED_DAY)
+
+    def test_online_month_wins_and_weekend_difference_is_not_logged(self):
+        online = {"2027-01-%02d" % day for day in range(1, 32)
+                  if datetime.date(2027, 1, day).weekday() >= 5}
+        online.add("2027-01-01")
+        online.add("2027-01-04")
+        with sf_calendar._LOCK:  # discipline-ok(R5): 安装已确认在线月表的唯一状态入口。
+            sf_calendar._month_cache["2027-01"] = online  # discipline-ok(R5): 注入交易所月表。
+            sf_calendar._fetched_months.add("2027-01")  # discipline-ok(R5): 标记月表已确认。
+        with mock.patch.object(sf_calendar, "log_line") as log:
+            self.assertTrue(sf_calendar.is_holiday(self.JANUARY_FOURTH))
+            self.assertTrue(sf_calendar.is_holiday(self.NEW_YEAR_DAY))
+        messages = [str(call.args[0]) for call in log.call_args_list]
+        self.assertEqual(sum("不一致" in message for message in messages), 1)
+
+    def test_online_month_removal_of_builtin_workday_wins_and_is_logged(self):
+        ym = "2027-02"
+        removed = datetime.date.fromisoformat("2027-02-05")
+        with sf_calendar._LOCK:  # discipline-ok(R5): 安装确认在线月表以复现交易所修订。
+            sf_calendar._month_cache[ym] = set()  # discipline-ok(R5): 在线表明确不含内置休市日。
+            sf_calendar._fetched_months.add(ym)  # discipline-ok(R5): 标记在线数据已确认。
+        with mock.patch.object(sf_calendar, "log_line") as log:
+            self.assertFalse(sf_calendar.is_holiday(removed))
+        messages = [str(call.args[0]) for call in log.call_args_list]
+        self.assertEqual(sum("不一致" in message for message in messages), 1)
+
+    def test_online_month_switch_uses_the_latest_official_cache(self):
+        ym = "2027-01"
+        closed = self.JANUARY_FOURTH
+        with sf_calendar._LOCK:  # discipline-ok(R5): 安装切换前的未确认缓存状态。
+            sf_calendar._month_cache[ym] = set()  # discipline-ok(R5): 模拟后台尚未完成前的空缓存。
+        original = sf_calendar._peek_month  # discipline-ok(R5): 交错测试必须拦住缓存读取与后台替换之间的内部边界。
+
+        def switch_after_peek(_ym):
+            result = original(_ym)
+            with sf_calendar._LOCK:  # discipline-ok(R5): 模拟后台在读缓存后完成官方月表替换。
+                sf_calendar._month_cache[ym] = {closed.isoformat()}  # discipline-ok(R5): 写入新在线集合。
+                sf_calendar._fetched_months.add(ym)  # discipline-ok(R5): 标记官方月表已确认。
+            return result
+
+        with mock.patch.object(sf_calendar, "_peek_month", side_effect=switch_after_peek):
+            self.assertTrue(sf_calendar.is_holiday(closed))
+
+    def test_year_end_reminder_ignores_an_earlier_current_year(self):
+        self.assertIsNone(sf_calendar.holiday_table_reminder(datetime.date(2026, 12, 2)))
+
+    def test_year_end_reminder_fires_inside_45_days(self):
+        self.assertIsNone(sf_calendar.holiday_table_reminder(datetime.date(2027, 11, 16)))
+        self.assertEqual(sf_calendar.holiday_table_reminder(datetime.date(2027, 11, 17)),
+                         "请补 2028 年的 A 股休市表")
+
+    def test_year_end_reminder_rejects_invalid_lead_days(self):
+        with self.assertRaises(ValueError):
+            sf_calendar.holiday_table_reminder(datetime.date(2027, 11, 17), 0)
 
 
 class TestFetchFailureIsAudible(_CalendarTestBase):

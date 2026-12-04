@@ -83,6 +83,8 @@ def _make_chain_tool_test(script):
 
     test.__name__ = "test_self_test_%s" % script[:-3]
     test.__doc__ = "%s 的 --self-test 必须可执行并成功返回 0。" % script
+    if script == "verify_install_paths.py":
+        test._sf_timeout = 210.0  # discipline-ok(R5): 180秒子进程预算后保留30秒让超时结果与覆盖数据收尾。
     return test
 
 
@@ -280,6 +282,9 @@ class TestChainToolFactory(SFCase):
             with self.assertRaises(AssertionError):
                 _run_chain_tool_case(self, "missing_tool.py")
 
+    def test_verify_install_paths_self_test_has_installation_budget(self):
+        method = ChainToolSelfTestCases.test_self_test_verify_install_paths
+        self.assertEqual(method._sf_timeout, 210.0)  # discipline-ok(R5): 动态方法必须有比180秒子进程预算更长的watchdog收尾余量。
 
 for _chain_tool in chain_tools():
     if _chain_tool in CHAIN_SELF_TEST_SKIPS:

@@ -21,6 +21,14 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import sf_config
 from sf_constants import BG_MODE_DEFAULT, DEFAULT_STOCK, MAX_H, MIN_H
+from tests._base import SFCase
+
+
+class TestRevisionHasTargets(SFCase):
+    def test_invalid_revision_and_corrupt_entries_have_no_effective_target(self):
+        self.assertFalse(sf_config.revision_has_targets(("only", "two")))
+        revision = ("epoch", None, ("not-json", json.dumps(["not-an-alert"])))
+        self.assertFalse(sf_config.revision_has_targets(revision))
 
 
 class _ConfigTestCase(unittest.TestCase):
@@ -75,11 +83,20 @@ class _ConfigTestCase(unittest.TestCase):
 class TestBackupFailureNotSilent(_ConfigTestCase):
     """修复1：备份失败必须可见（WARNING），且不得阻断主写盘。"""
 
+    def _fail_backup_only(self, error):
+        real = sf_config._atomic_write_json  # discipline-ok(R5): 故障注入必须包住备份原子写边界，不能改动主配置写入。
+
+        def fail(path, payload):
+            if os.path.abspath(path) == os.path.abspath(self._bak):
+                raise error
+            return real(path, payload)
+
+        return patch.object(sf_config, "_atomic_write_json", side_effect=fail)
+
     def test_backup_failure_logs_warning(self):
-        """copy2 抛异常（磁盘满/权限/被占用）→ 记 WARNING 且含关键信息"""
+        """原子备份写入失败（磁盘满/权限/被占用）→ 记 WARNING 且含关键信息"""
         self._write({"code": "sh600000", "x": 1, "y": 2, "h": 240, "bg": "glass"})
-        with patch.object(sf_config.shutil, "copy2",
-                          side_effect=OSError(28, "No space left on device")):
+        with self._fail_backup_only(OSError(28, "No space left on device")):
             sf_config.save_config("sh600519", 10, 20, 240, "glass")
         self.assert_warned("backup")
         self.assert_warned(sf_config.CONFIG_BACKUP_PATH)
@@ -87,7 +104,7 @@ class TestBackupFailureNotSilent(_ConfigTestCase):
     def test_backup_failure_does_not_abort_main_write(self):
         """备份失败只是保险失效，主配置仍必须正常落盘（返回 True + 内容正确）"""
         self._write({"code": "sh600000", "x": 1, "y": 2, "h": 240, "bg": "glass"})
-        with patch.object(sf_config.shutil, "copy2", side_effect=PermissionError("denied")):
+        with self._fail_backup_only(PermissionError("denied")):
             ok = sf_config.save_config("sh600519", 10, 20, 240, "glass")
         self.assertIs(ok, True, "备份失败不应导致 save_config 失败")
         d = self._read()
@@ -97,7 +114,7 @@ class TestBackupFailureNotSilent(_ConfigTestCase):
     def test_backup_failure_keeps_no_snapshot_but_old_config_still_on_disk(self):
         """备份失败时 .bak 不存在，但旧的完好配置在写盘完成前一直保留"""
         self._write({"code": "sh600000", "x": 1, "y": 2, "h": 240, "bg": "glass"})
-        with patch.object(sf_config.shutil, "copy2", side_effect=OSError("busy")):
+        with self._fail_backup_only(OSError("busy")):
             sf_config.save_config("sh600519", 10, 20, 240, "glass")
         self.assertFalse(os.path.exists(self._bak), "备份失败不应留下 .bak")
 

@@ -211,7 +211,7 @@ class ReleaseReadbackCase(SFCase):
             readback.check_dmg(self.root / "download.dmg", {"path": "candidate", "sha256": "expected"})
         self.assertEqual(runner.call_args_list[-1].args[0][1], "detach")
 
-    def exercise(self, failure=None):
+    def exercise(self, failure=None, *, frozen=False):
         root = self.root / (failure or "good")
         root.mkdir()
         app = root / "Skyrocket.app"
@@ -270,6 +270,8 @@ class ReleaseReadbackCase(SFCase):
             (installed / "payload").write_bytes(b"other installed app")
         marker_state = ("a" * 64, "environment") if failure == "redirect_entry" else ("", "keychain_not_configured")
         with mock.patch.object(readback.release_state, "validate", return_value=state), \
+                mock.patch.object(readback.release_state, "validate_frozen", return_value=state), \
+                mock.patch.object(readback.release_state, "validate_historical", return_value=state), \
                 mock.patch.object(readback, "check_token_state", return_value=marker_state), \
                 mock.patch.object(readback, "download", side_effect=download), \
                 mock.patch.object(readback, "api", side_effect=api), \
@@ -281,8 +283,15 @@ class ReleaseReadbackCase(SFCase):
                 mock.patch.object(readback.subprocess, "run"), \
                 mock.patch.object(smoke_frozen_app, "run_smoke", return_value=(1 if failure == "startup" else 0, {"fixture": True})):
             out = root / "readback.json"
-            result = readback.verify(root, root / "state.json", publication, out, installed)
+            result = readback.verify(root, root / "state.json", publication, out, installed, frozen=frozen)
         return result, json.loads(out.read_text())
+
+    def test_frozen_readback_runs_all_channels_and_discloses_validation_mode(self):
+        result, report = self.exercise(frozen=True)
+        self.assertEqual(result, 0)
+        self.assertEqual(report["validation_mode"], "frozen_published")
+        self.assertEqual(set(report["checks"]), {"ota_manifest", "zip", "dmg", "public_source",
+                                               "checksums", "public_ci", "final_startup"})
 
     def test_orchestration_keeps_failures_and_does_not_promote(self):
         result, report = self.exercise()
@@ -306,6 +315,34 @@ class ReleaseReadbackCase(SFCase):
         self.assertEqual(result, 1)
         self.assertFalse(report["verified"])
         self.assertEqual(report["checks"]["zip"]["status"], "failed")
+
+    def test_frozen_readback_rejects_state_drift_between_initial_and_final_validation(self):
+        frozen = {"stage": "released_pending_acceptance", "token": "first"}
+        historical = {"stage": "released_pending_acceptance", "token": "second"}
+        with mock.patch.object(readback.release_state, "validate_frozen", return_value=frozen), \
+                mock.patch.object(readback.release_state, "validate_historical", return_value=historical):
+            with self.assertRaisesRegex(ValueError, "冻结读回校验期间发生变化"):
+                readback.validate_readback_state(self.root, self.root / "state.json", frozen=True)
+
+    def test_default_readback_mode_uses_current_source_validation(self):
+        with mock.patch.object(readback.release_state, "validate", return_value={"stage": "released_pending_acceptance"}) as current, \
+                mock.patch.object(readback.release_state, "validate_frozen") as frozen, \
+                mock.patch.object(readback.release_state, "validate_historical") as historical:
+            self.assertEqual(readback.validate_readback_state(self.root, self.root / "state.json"),
+                             {"stage": "released_pending_acceptance"})
+        current.assert_called_once_with(self.root, self.root / "state.json", "released_pending_acceptance")
+        frozen.assert_not_called()
+        historical.assert_not_called()
+
+    def test_cli_frozen_mode_is_explicit_and_paths_are_absolute(self):
+        args = ["--root", str(self.root), "--state", "state.json", "--publication", "publication.json",
+                "--out", "new-readback.json"]
+        with mock.patch.object(readback, "verify", return_value=0) as verify:
+            self.assertEqual(readback.main(args), 0)
+            self.assertFalse(verify.call_args.kwargs["frozen"])
+            self.assertEqual(readback.main(args + ["--frozen-published"]), 0)
+            self.assertTrue(verify.call_args.kwargs["frozen"])
+            self.assertTrue(all(path.is_absolute() for path in verify.call_args.args[:4]))
 
     def test_cli_incomplete_and_file_errors(self):
         with contextlib.redirect_stderr(io.StringIO()):

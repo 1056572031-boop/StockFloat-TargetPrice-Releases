@@ -648,6 +648,50 @@ class TestArtifactFingerprint(SFCase):
             self.assertTrue(any(item["path"] == "new.py" for item in actual["files"]))
 
 
+class TestQualityEvidenceCliDispatch(SFCase):
+    def test_init_writes_record_and_refuses_overwrite(self):
+        with tempfile.TemporaryDirectory(prefix="quality-cli-") as directory:
+            path = Path(directory) / "change.json"
+            with patch("sys.stdout", new_callable=__import__("io").StringIO) as output:
+                self.assertEqual(evidence.main(["init", str(path)]), 0)
+            self.assertTrue(path.is_file())
+            self.assertIn(str(path), output.getvalue())
+            with patch("sys.stderr", new_callable=__import__("io").StringIO) as errors:
+                self.assertEqual(evidence.main(["init", str(path)]), 2)
+            self.assertIn("不覆盖", errors.getvalue())
+
+    def test_main_dispatches_local_quality_commands_to_real_outputs(self):
+        with tempfile.TemporaryDirectory(prefix="quality-cli-dispatch-") as directory:
+            base = Path(directory)
+            root = isolated_source_root(base)
+            artifact = base / "artifact.bin"
+            artifact.write_bytes(b"quality artifact")
+            record = evidence.template()
+            record.update({
+                "intent": "本地质量证据CLI分派特征测试",
+                "scope": ["probe.py"],
+                "acceptance": ["命令分派闭环"],
+                "acceptance_map": [{"acceptance": "命令分派闭环", "evidence_index": 0}],
+                "verification_evidence": [{"command": "/usr/bin/true", "exit_code": 0,
+                                             "receipt": "missing.json"}],
+                "artifact_fingerprint": {"artifacts": [{"path": artifact.name}]},
+                "unverified_limitations": ["仅验证本地CLI分派，不代表真实发布或设备验收"],
+            })
+            record_path = base / "record.json"
+            record_path.write_text(json.dumps(record), encoding="utf-8")
+            with patch("sys.stdout", new_callable=__import__("io").StringIO):
+                self.assertEqual(evidence.main(["validate", str(record_path)]), 0)
+                self.assertEqual(evidence.main(["snapshot", str(record_path), "--root", str(root)]), 0)
+                self.assertEqual(evidence.main(["impact", str(record_path), "--root", str(root)]), 0)
+                self.assertEqual(evidence.main(["manifest", str(record_path), "--root", str(root)]), 0)
+                self.assertEqual(evidence.main(["qualification-report", str(record_path),
+                                                "--root", str(root)]), 1)
+            self.assertTrue(record_path.with_suffix(".snapshot.json").is_file())
+            self.assertTrue(record_path.with_suffix(".impact.json").is_file())
+            self.assertTrue(record_path.with_suffix(".manifest.json").is_file())
+            self.assertTrue(record_path.with_suffix(".qualification-report.json").is_file())
+
+
 class TestExecutionReceipt(SFCase):
     def setUp(self):
         super().setUp()

@@ -196,10 +196,28 @@ def check_dmg(path: Path, app: dict[str, Any]) -> None:
         parent.rmdir()
 
 
-def verify(root: Path, state_path: Path, publication: Path, out: Path, installed: Path) -> int:
+def _assert_frozen_state_unchanged(previous: dict[str, Any], current: dict[str, Any]) -> None:
+    if current != previous:
+        raise ValueError("发布状态在冻结读回校验期间发生变化")
+
+
+def validate_readback_state(root: Path, state_path: Path, *, frozen: bool = False) -> dict[str, Any]:
+    """只读验收可显式绑定已发布候选；不把维护源码当作发行源码。"""
+    if not frozen:
+        return release_state.validate(root, state_path, "released_pending_acceptance")
+    state = release_state.validate_frozen(root, state_path, "released_pending_acceptance")
+    # frozen 校验锚点、候选及四份资产；historical 额外逐项核对全部已绑定观察证据。
+    bound = release_state.validate_historical(state_path, "released_pending_acceptance")
+    if frozen:
+        _assert_frozen_state_unchanged(state, bound)
+    return state
+
+
+def verify(root: Path, state_path: Path, publication: Path, out: Path, installed: Path,
+           *, frozen: bool = False) -> int:
     if out.exists():
         raise ValueError("不覆盖已有发布后读回；请使用新 --out 路径")
-    state = release_state.validate(root, state_path, "released_pending_acceptance")
+    state = validate_readback_state(root, state_path, frozen=frozen)
     receipt = evidence.load(publication)
     if receipt.get("source") != state["source"] or receipt.get("version") != state["version"]:
         raise ValueError("公开发布回执与候选不同源")
@@ -299,7 +317,10 @@ def verify(root: Path, state_path: Path, publication: Path, out: Path, installed
     observe("checksums", checksums)
     observe("public_ci", lambda: check_ci(receipt["public_commit"]))
     observe("final_startup", startup)
-    release_state.validate(root, state_path, "released_pending_acceptance")
+    final_state = validate_readback_state(root, state_path, frozen=frozen)
+    if frozen:
+        _assert_frozen_state_unchanged(state, final_state)
+    report["validation_mode"] = "frozen_published" if frozen else "current_source"
     report["downloaded_files"] = {path.name: release_state.reference(path) for path in downloads.iterdir()}
     report["verified"] = all(item["status"] == "passed" for item in checks.values())
     evidence.atomic_json(out, report)
@@ -312,9 +333,12 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("state", "publication", "out"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--installed-app", type=Path, default=Path("/Applications/Skyrocket.app"))
+    parser.add_argument("--frozen-published", action="store_true",
+                        help="仅独立读回：校验已发布冻结候选与全部绑定证据，不使用维护提交代替发行源码")
     args = parser.parse_args(argv)
     try:
-        return verify(args.root.resolve(), args.state, args.publication, args.out, args.installed_app)
+        return verify(args.root.resolve(), args.state.resolve(), args.publication.resolve(), args.out.resolve(),
+                      args.installed_app, frozen=args.frozen_published)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         print("发布后读回失败: " + str(exc), file=sys.stderr)
         return 1

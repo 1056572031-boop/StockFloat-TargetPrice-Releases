@@ -319,7 +319,6 @@ test('deployment verification only reports production secret metadata, never fun
     FEEDBACK_ADMIN_DELETE_TOKEN: { type: 'plain_text' },
   } } } }).metadata, 'missing_or_unavailable');
 });
-
 test('post-deployment readback fails closed and identifies already deployed state', async () => {
   const { verifyAfterDeployment } = await import('../deploy-pages.mjs');
   const secret = 'SYNTHETIC-SECRET-DO-NOT-LOG';
@@ -335,4 +334,100 @@ test('post-deployment readback fails closed and identifies already deployed stat
       return true;
     });
   }
+});
+
+test('receipt writes stay private and duplicate reservation never replaces existing evidence', async () => {
+  const { reserveReceipt, writeReceipt } = await import('../deploy-pages.mjs');
+  const directory = await fs.mkdtemp(join(tmpdir(), 'feedback-private-receipt-test-'));
+  try {
+    const path = await reserveReceipt(directory);
+    const mode = (await fs.stat(path)).mode & 0o777;
+    assert.equal(mode, 0o600);
+    await writeReceipt(path, { status: 'in_progress', stage: 'reserved' });
+    assert.equal((await fs.stat(path)).mode & 0o777, 0o600);
+    const link = join(directory, 'receipt-link.json');
+    const target = join(directory, 'outside.json');
+    await fs.writeFile(target, 'outside');
+    await fs.symlink(target, link);
+    await assert.rejects(() => writeReceipt(link, { status: 'completed' }));
+    assert.equal(await fs.readFile(target, 'utf8'), 'outside');
+    await assert.rejects(() => reserveReceipt(directory), /Receipt already exists/);
+  } finally { await fs.rm(directory, { recursive: true, force: true }); }
+});
+
+test('receipt write ignores a planted predictable temporary symlink', async () => {
+  const { writeReceipt } = await import('../deploy-pages.mjs');
+  const directory = await fs.mkdtemp(join(tmpdir(), 'feedback-receipt-temp-link-'));
+  const path = join(directory, 'receipt.json');
+  const target = join(directory, 'outside.json');
+  const temporary = `${path}.tmp-${process.pid}-123`;
+  const originalNow = Date.now;
+  try {
+    await fs.writeFile(target, 'outside');
+    await fs.symlink(target, temporary);
+    Date.now = () => 123;
+    await writeReceipt(path, { status: 'completed' });
+    assert.equal(await fs.readFile(target, 'utf8'), 'outside');
+    assert.deepEqual(JSON.parse(await fs.readFile(path, 'utf8')), { status: 'completed' });
+  } finally {
+    Date.now = originalNow;
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('receipt operations reject a symbolic-link parent directory', async () => {
+  const { reserveReceipt, writeReceipt } = await import('../deploy-pages.mjs');
+  const directory = await fs.mkdtemp(join(tmpdir(), 'feedback-receipt-parent-link-'));
+  const realDirectory = join(directory, 'real');
+  const linkedDirectory = join(directory, 'linked');
+  const receipt = join(linkedDirectory, 'deployment-receipt.json');
+  try {
+    await fs.mkdir(realDirectory);
+    await fs.symlink(realDirectory, linkedDirectory, 'dir');
+    await assert.rejects(() => writeReceipt(receipt, { status: 'completed' }), /symbolic link/);
+    await assert.rejects(() => reserveReceipt(linkedDirectory), /symbolic link/);
+    await assert.rejects(fs.lstat(join(realDirectory, 'deployment-receipt.json')));
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('receipt operations reject a symbolic-link ancestor below the requested directory', async () => {
+  const { reserveReceipt, writeReceipt } = await import('../deploy-pages.mjs');
+  const directory = await fs.mkdtemp(join(tmpdir(), 'feedback-receipt-ancestor-link-'));
+  const realDirectory = join(directory, 'real');
+  const linkedAncestor = join(directory, 'linked');
+  const nestedDirectory = join(linkedAncestor, 'nested');
+  const receipt = join(nestedDirectory, 'deployment-receipt.json');
+  try {
+    await fs.mkdir(join(realDirectory, 'nested'), { recursive: true });
+    await fs.symlink(realDirectory, linkedAncestor, 'dir');
+    await assert.rejects(() => writeReceipt(receipt, { status: 'completed' }), /symbolic link/);
+    await assert.rejects(() => reserveReceipt(nestedDirectory), /symbolic link/);
+    await assert.rejects(fs.lstat(join(realDirectory, 'nested', 'deployment-receipt.json')));
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('resume refuses a forged deployment id before authenticating or writing', async () => {
+  const { reserveReceipt, resumeDeployment, writeReceipt } = await import('../deploy-pages.mjs');
+  const directory = await fs.mkdtemp(join(tmpdir(), 'feedback-forged-id-test-'));
+  try {
+    const path = await reserveReceipt(directory);
+    await writeReceipt(path, { schema_version: 2, status: 'in_progress', stage: 'deployment_confirmed',
+      project: 'feedback', expected_project_subdomain: 'feedback.pages.dev', previous_deployment_id: 'old',
+      deployment_id: 'new', deployment_domain: 'new.feedback.pages.dev',
+      deployment_command_output: 'https://new.feedback.pages.dev' });
+    let probe = 0;
+    await assert.rejects(() => resumeDeployment(path, {
+      cloudflare: async () => ({ ...newProject(), canonical_deployment: {
+        id: 'forged', environment: 'production', url: 'https://new.feedback.pages.dev',
+      } }),
+      fetcher: async () => { probe += 1; return new Response('{}'); },
+      adminToken: secret.repeat(2),
+    }), /identity|readback/);
+    assert.equal(probe, 0);
+    assert.equal(JSON.parse(await fs.readFile(path, 'utf8')).stage, 'deployment_confirmed');
+  } finally { await fs.rm(directory, { recursive: true, force: true }); }
 });

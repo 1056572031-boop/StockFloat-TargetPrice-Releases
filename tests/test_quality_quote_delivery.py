@@ -12,6 +12,7 @@ import stock_float_window as window
 import targets
 from tests._base import SFCase
 from tests.test_window_poll_message_routing import _Host
+import test_runner as runner
 
 NOW = datetime.datetime(2026, 10, 14, 10, 0,
                         tzinfo=datetime.timezone(datetime.timedelta(hours=8)))
@@ -467,7 +468,10 @@ class QuoteDeliveryTests(SFCase):
                                "_wake_ui": lambda: None}.items():
                 setattr(host, key, value)
             quote = {"price": "101", "code": host.code}
-            with mock.patch("sf_quote_delivery.quote_is_current", return_value=True):
+            revision = ("rev", 1, ("{\"target\": 100}",))
+            with mock.patch("sf_quote_delivery.quote_is_current", return_value=True), \
+                    mock.patch("sf_config.alerts_revision", return_value=revision), \
+                    mock.patch("sf_config.revision_has_targets", return_value=True):
                 window.FloatWindow._q_put(host, ("quote", (host.code, quote)))  # discipline-ok(R5): 实际接收。
             def apply(data):
                 if id(data) not in host._target_display_skip:  # discipline-ok(R5): 模拟显示路径判断。
@@ -492,7 +496,10 @@ class QuoteDeliveryTests(SFCase):
                 setattr(host, key, value)
             first = {"price": "90", "code": host.code}
             latest = {"price": "110", "code": host.code}
-            with mock.patch("sf_quote_delivery.quote_is_current", return_value=True):
+            revision = ("rev", 1, ("{\"target\": 100}",))
+            with mock.patch("sf_quote_delivery.quote_is_current", return_value=True), \
+                    mock.patch("sf_config.alerts_revision", return_value=revision), \
+                    mock.patch("sf_config.revision_has_targets", return_value=True):
                 window.FloatWindow._q_put(host, ("quote", (host.code, first)))  # discipline-ok(R5): 实际入队。
                 window.FloatWindow._q_put(host, ("quote", (host.code, latest)))  # discipline-ok(R5): 后续显示帧。
             def apply(quote):
@@ -1548,6 +1555,11 @@ class QuoteDeliveryTests(SFCase):
         self.assertEqual(ticks.take("0"), [])
         self.assertEqual(ticks.take("4"), [{"price": "100"}])
 
+    def test_ordered_eviction_has_a_coverage_collection_budget(self):
+        method = type(self).test_ordered_eviction_clears_old_stock_overflow_state
+        self.assertEqual(method._sf_timeout, 180.0)  # discipline-ok(R5): 容量状态机在coverage下经实测超过默认60秒，预算必须保持局部且可审查。
+
+    @runner.test_timeout(180.0)
     def test_ordered_eviction_clears_old_stock_overflow_state(self):
         ticks = TargetTickBuffer()
         with mock.patch("sf_logging.log_line"), mock.patch("sf_logging.log_swallow"):

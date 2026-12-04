@@ -4,9 +4,9 @@
 import fcntl
 import functools
 import json
+import math
 import os
 import re
-import shutil
 import stat
 import tempfile
 import threading
@@ -425,7 +425,7 @@ def _backup_config():
                         "读取失败" if current is _UNREADABLE else "不可解析",
                         CONFIG_BACKUP_PATH), "WARNING")
             return
-        shutil.copy2(CONFIG_PATH, CONFIG_BACKUP_PATH)
+        _atomic_write_json(CONFIG_BACKUP_PATH, current)
     except Exception as exc:
         # v1.2.65 第1轮走查修复：备份失败此前被 `except: pass` 静默吞掉 ——
         # 磁盘满 / 权限不足 / 文件被占用时，用户和日志都不知情。危害在于备份是
@@ -980,6 +980,24 @@ def alerts_revision(code=None):
         epoch = ("backup", raw.get("alerts_epoch")) if from_backup else raw.get("alerts_epoch")
         return (epoch, revisions.get(wanted), tuple(_alert_structure(structural)))
     return raw.get("alerts_revision")
+
+
+def revision_has_targets(revision):
+    """Return whether a per-stock revision contains an effective target entry."""
+    from sf_constants import TARGET_DIR_ABOVE, TARGET_DIR_BELOW
+    if not isinstance(revision, tuple) or len(revision) != 3:
+        return False
+    for encoded in revision[2]:
+        try:
+            alert = json.loads(encoded)
+            target = float(alert.get("target"))
+        except (AttributeError, TypeError, ValueError, json.JSONDecodeError):
+            continue
+        if (alert.get("direction") in (TARGET_DIR_ABOVE, TARGET_DIR_BELOW) and
+                math.isfinite(target) and target > 0 and
+                str(alert.get("session_date") or "").strip()):
+            return True
+    return False
 
 
 def _alert_structure(alerts):

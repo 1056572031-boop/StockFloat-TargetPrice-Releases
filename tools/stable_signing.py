@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -168,6 +169,18 @@ def verify(app: Path, policy: dict) -> dict:
             "camera_permission_persistence": "requires_live_upgrade_test"}
 
 
+def _unlock_keychain(password: str, keychain: Path) -> None:
+    args = ["/usr/bin/security", "unlock-keychain", "-p", password, str(keychain)]
+    try:
+        run(args)
+    except ValueError as exc:
+        text = str(exc)
+        if "SecKeychainUnlock" not in text or "Invalid argument" not in text:
+            raise
+        time.sleep(0.1)
+        run(args)
+
+
 @contextmanager
 def signing_keychain(policy: dict, state: Path):
     """Expose the pinned keychain only while codesign resolves its private key."""
@@ -176,7 +189,7 @@ def signing_keychain(policy: dict, state: Path):
     current = shlex.split(run(["/usr/bin/security", "list-keychains", "-d", "user"]))
     added = not any(Path(path) == keychain for path in current)
     try:
-        run(["/usr/bin/security", "unlock-keychain", "-p", password, str(keychain)])
+        _unlock_keychain(password, keychain)
         if added:
             run(["/usr/bin/security", "list-keychains", "-d", "user", "-s", *current,
                  str(keychain)])

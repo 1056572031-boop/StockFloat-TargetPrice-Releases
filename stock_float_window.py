@@ -90,7 +90,7 @@ from sf_quote import (MinutePoints, fetch_minute, fetch_quote, target_limit_pric
                       load_api_urls, market_status, price_decimals)
 from sf_quote import degraded_source_streak, get_last_quote_source
 from sf_quote import get_last_minute_source   # 诊断：分时这一路最近成功走的是哪个源
-from sf_quote import QuoteData, ensure_current_quote, quote_is_current
+from sf_quote import QuoteData, ensure_current_quote, minute_auction_waiting, quote_is_current
 from sf_quote import _is_trading_time
 from sf_quote import _is_mainland_index_code
 # v1.4.10 功耗：后台线程按需休眠时要卡"交易时段翻转点"，否则会睡过 09:30 开盘
@@ -103,8 +103,8 @@ from sf_scheduler import compute_poll_interval
 from sf_animator import anim_duration_ms, crossed_key_level, is_tiny_move, quote_changed
 
 # ---- 模块化拆分 sf_quote_loop（v1.2.40 上帝类拆分第二步②）：行情循环与轮询调度 ----
-from sf_quote_loop import (QuoteLoopSchedule, WakeDetector, minute_retry_state,
-                           next_poll_backoff, off_market_retry_interval,
+from sf_quote_loop import (QuoteLoopSchedule, WakeDetector, intraday_minute_retry_interval,
+                           minute_retry_state, next_poll_backoff, off_market_retry_interval,
                            ui_poll_interval_ms, ui_top_poll_interval_ms)
 # 主窗消息路由：只负责队列消费与行情合批，业务应用仍留在主线程。
 from sf_window_message_router import WindowMessageRouter
@@ -134,6 +134,7 @@ from sf_network import get_last_http_status
 from sf_network import _NET_MONITOR, _NET_POOL
 
 # ---- 模块化拆分 sf_config：显式导入 ----
+import sf_config
 from sf_config import load_config, save_config, is_first_install
 # v1.3.45：首屏数据快照（冷启动预填，消除"占位符 → 真实数据"的内容跳变）
 from sf_config import load_last_quote, save_last_quote
@@ -159,6 +160,7 @@ import sf_dock_motion
 from sf_utils import fmt_pct
 from sf_utils import _drop_flash_due
 from sf_utils import market_prefix
+from sf_utils import normalize_code
 
 # ---- 模块化拆分 sf_constants：显式导入（含私有名） ----
 from sf_constants import (ANIM_LARGE_MS, ANIM_LARGE_PCT, ANIM_NORMAL_MS, ANIM_TINY_PRICE,
@@ -322,6 +324,9 @@ def _peek_install_result():
 
 def _update_inventory():
     """更新通道的落盘现场：/Applications 里的隐藏回退包 + staging 残留（S38）。
+
+    staging 中的下载残留按短年龄门槛清理；助手副本与交接回执只有超过一周才会挪入
+    回收目录，且清理只移动不删除。
 
     末态里再带一份"本进程刚清理过什么"（`prune`）—— 只写日志会被轮转挤掉，
     而"我上一次更新失败留下的半包还在不在"恰恰是需要远程回答的问题。
@@ -516,7 +521,7 @@ class _UpdateWindowControls:
         return self._target.queue_update_message(item)
 
     def show_message(self, title, body):
-        return self._target.show_update_message(title, body)
+        return self._target._show_update_message(title, body)
 
     def show_checking(self):
         return self._target.show_checking_dialog()
@@ -888,6 +893,15 @@ def _normalize_code_6(code):
     return c
 
 
+def _normalize_target_tick_code(code):
+    """持久目标价 tick 的股票身份：保留市场，兼容北交所旧四位代码。"""
+    normalized = normalize_code(code)
+    if (normalized.startswith("bj") and len(normalized) == 6 and
+            normalized[2:].isdigit()):
+        return normalized + "00"
+    return normalized
+
+
 def _explicit_prefix(code):
     """代码里明写的交易所前缀（sh/sz/bj），没写返回空串。"""
     c = (code or "").strip().lower()
@@ -1195,7 +1209,10 @@ class FloatWindow(GlassMixin, RenderMixin, QWidget):
     _minute_day = _state_property("_minute_day")
     _minute_stale = _state_property("_minute_stale")
     _minute_last_ok_at = _state_property("_minute_last_ok_at")
+    _minute_retry_backoff_streak = _state_property("_minute_retry_backoff_streak")
     _net_ok = _state_property("_net_ok")
+    _quote_stale = _state_property("_quote_stale")
+    _quote_clock_skew_sec = _state_property("_quote_clock_skew_sec")
     _quote_fail = _state_property("_quote_fail")
     _last_ok_time = _state_property("_last_ok_time")
     _real_price = _state_property("_real_price")
@@ -1467,21 +1484,23 @@ class FloatWindow(GlassMixin, RenderMixin, QWidget):
         self._quote_runtime = QuoteRuntimeController()
         tick_store_path = os.environ.get("SF_TARGET_TICKS_PATH")
         if tick_store_path is None and os.environ.get("SF_TARGET_TICKS_DISABLE") != "1":
-            import sf_config
             tick_store_path = os.path.join(os.path.dirname(os.path.abspath(sf_config.CONFIG_PATH)),
                                            "target_ticks.sqlite")
         if tick_store_path is None:
             self._target_ticks = TargetTickBuffer()
         else:
             try:
-                from sf_target_tick_store import TargetTickStore
+                from sf_target_tick_store import open_or_recover
                 os.makedirs(os.path.dirname(os.path.abspath(tick_store_path)), exist_ok=True)
-                with TargetTickStore(tick_store_path):
-                    pass
-                self._target_ticks = TargetTickBuffer(
-                    persistent_path=tick_store_path, persistent_max_entries=100000,
-                    persistent_max_bytes=64 * 1024 * 1024, async_recovery=True,
-                    on_recovery=self._wake_ui)
+                with sf_config.target_tick_transaction():
+                    quarantined = open_or_recover(tick_store_path)
+                    self._target_ticks = TargetTickBuffer(
+                        persistent_path=tick_store_path, persistent_max_entries=100000,
+                        persistent_max_bytes=64 * 1024 * 1024, async_recovery=True,
+                        on_recovery=self._wake_ui)
+                if quarantined:
+                    log_line("target tick store quarantined and recreated: %s" % quarantined,
+                             "WARNING")
             except Exception as exc:
                 log_line("target tick store unavailable; using memory buffer: %r" % (exc,), "WARNING")
                 self._target_ticks = TargetTickBuffer()
@@ -3828,6 +3847,8 @@ QMenu::separator {
         # 存储里可能还留着它（今天早些时候设的），也可能什么都没有（第一次看这只）。
         self._adopt_targets_for(code)
         self.quote = None
+        self._quote_stale = False
+        self._quote_clock_skew_sec = 0.0
         self.minute_points = []
         # v1.4.18 走查（S1）：切股必须复位"目标价判定价"。_real_price/_price_is_fallback
         # 只在行情回调（_apply_quote）里写，切股时若不清零，收盘后/熔断开新行情迟迟不到，
@@ -4102,7 +4123,7 @@ QMenu::separator {
         v1.2.23：非交易时段降为 POLL_INTERVAL_OFF_MARKET（60 分钟）拉一次；
         v1.2.30：拉取失败（fetch 异常或空返回）进入短期快速重试窗口，以
         MINUTE_RETRY_INTERVAL 间隔连续重试，拿到有效数据立即恢复正常周期；
-        持续失败超过 MINUTE_RETRY_MAX 次后回落常规周期（防空转刷屏）。
+        持续失败超过 MINUTE_RETRY_MAX 次后进入指数退避（防空转刷屏）。
         防重入（_fetch_minute 返回 None）不参与成败判定，原周期行为保持不变。"""
         # v1.2.40：到期判定/长暂停退避/节拍调度下沉 sf_quote_loop.QuoteLoopSchedule；
         # 快速重试窗口状态转移下沉 sf_quote_loop.minute_retry_state（纯函数）
@@ -4110,17 +4131,32 @@ QMenu::separator {
         wake = WakeDetector()
         retry_left = 0        # >0：处于快速重试窗口，剩余可重试次数
         hot = False           # 已进入持续失败回落状态（避免耗尽窗口后反复重置快速重试）
+        last_trading = None
+        intraday_backoff_streak = 0
         retry_code = getattr(self, "code", None)
         while self.running:
             code = getattr(self, "code", None)
             if code != retry_code:
                 retry_left, hot, retry_code = 0, False, code
+                last_trading = None
+                intraday_backoff_streak = 0
+                self._minute_retry_backoff_streak = 0
                 self._minute_retry_left, self._minute_retry_hot = 0, False
             # v1.2.71：单调时钟（理由同 _quote_loop，墙钟回拨会静默停拉）
             now = time.monotonic()
             trading = self._is_trading_time()
+            if trading and last_trading is False:
+                retry_left, hot = 0, False
+                intraday_backoff_streak = 0
+                self._minute_retry_backoff_streak = 0
+            last_trading = trading
             base = self._minute_interval if trading else POLL_INTERVAL_OFF_MARKET
             if not trading:
+                # 盘后节奏走独立的 5/10/20/40/60 秒退避，不能复用日内快速窗口。
+                retry_left, hot = 0, False
+                self._minute_retry_left, self._minute_retry_hot = 0, False
+                intraday_backoff_streak = 0
+                self._minute_retry_backoff_streak = 0
                 # 收盘后 60 分钟一次只适用于上一次成功；拉取抛错（网络未恢复等）时
                 # 按 5/10/20/40/60 秒重试，成功一次 _minute_fail 归零即回到 60 分钟。
                 base = off_market_retry_interval(base, getattr(self, "_minute_fail", 0))
@@ -4131,6 +4167,8 @@ QMenu::separator {
                 # （展开态）把节奏放慢成常规的 2.5 倍。取 min 之后：展开态仍是 1.0s（不再
                 # 被拖慢），收起态 2.5s（比 30s 快 12 倍），盘后 2.5s（原样）。
                 interval = min(MINUTE_RETRY_INTERVAL, base)
+            elif trading and hot:
+                interval = intraday_minute_retry_interval(intraday_backoff_streak + 1)
             else:
                 interval = base
             if self._minimized:      # v1.2.39：缩到 Dock 隐藏期间低频拉取（防后台空转耗电）
@@ -4151,21 +4189,45 @@ QMenu::separator {
                     return
                 result = self._fetch_minute()
                 if result is not None:
-                    # v1.2.40：快速重试窗口状态转移（纯函数，行为与原内联分支逐位一致）
+                    # 快速重试窗口保持历史语义：盘后首次失败也要立刻按短周期重试。
+                    previous_retry_left, previous_hot = retry_left, hot
                     retry_left, hot = minute_retry_state(retry_left, hot, result, MINUTE_RETRY_MAX)
-                    # 诊断留痕（S52）：窗口状态留给主线程读，见 __init__ 同名注释
-                    self._minute_retry_left = retry_left
-                    self._minute_retry_hot = hot
-                    # Use the new retry state for this sleep, not one iteration later.
-                    interval = min(MINUTE_RETRY_INTERVAL, base) if retry_left > 0 else base
+                    if result:
+                        intraday_backoff_streak = 0
+                        self._minute_retry_backoff_streak = 0
+                    elif trading and previous_hot and previous_retry_left == 0:
+                        intraday_backoff_streak += 1
+                        self._minute_retry_backoff_streak = intraday_backoff_streak
+                    # 诊断留痕（S52）：盘后保留局部快速重试调度，但不把日内状态暴露出去。
+                    if trading:
+                        self._minute_retry_left = retry_left
+                        self._minute_retry_hot = hot
+                    else:
+                        self._minute_retry_left, self._minute_retry_hot = 0, False
+                    # 下一拍按本轮刚更新的状态决定，不能把窗口耗尽后的退避又重置回常规周期。
+                    if retry_left > 0:
+                        interval = min(MINUTE_RETRY_INTERVAL, base)
+                    elif trading and hot:
+                        interval = intraday_minute_retry_interval(intraday_backoff_streak + 1)
+                    elif not trading:
+                        interval = off_market_retry_interval(
+                            POLL_INTERVAL_OFF_MARKET, getattr(self, "_minute_fail", 0))
+                    else:
+                        interval = base
                     if self._minimized:
                         interval = max(interval, POLL_INTERVAL_MINIMIZED)
-                    # 窗口已耗尽仍失败：保持 hot 回落常规周期，不再重复进入快速重试
+                    # 窗口已耗尽仍失败：保持 hot 并进入指数退避，不再重复进入快速重试。
             # v1.4.10：分时线程是空转最严重的一条（展开 1s / 收起 30s 的间隔，
             # 却按 0.1s 节拍轮询，实测空转 93.8%~99.7%）。改为睡到下一次真正到期，
             # 到期时刻逐次不变。
             if not self._sleep(self._nap(sched, now, interval)):
                 return
+
+    def _refresh_quote_staleness(self):
+        """Ask the presentation controller to refresh display-only quote freshness."""
+        presentation = _lazy_attr(self, "_quote_presentation", QuotePresentationController)
+        if presentation.refresh_quote_staleness(_beijing_now(), quote_is_current):
+            self._need_redraw = True
 
     def _wake_ui(self):
         """通知主线程"队列里有新东西，立刻来取"（v1.4.10 功耗）。
@@ -4334,6 +4396,8 @@ QMenu::separator {
                         if isinstance(quote, QuoteData):
                             try:
                                 quote.target_revision = sf_config.alerts_revision(code)
+                                if not sf_config.revision_has_targets(quote.target_revision):
+                                    quote._target_unprotected = True
                             except Exception as exc:
                                 quote.target_revision = None
                                 log_line("target revision unavailable on quote receipt: %r" % (exc,), "WARNING")
@@ -4348,7 +4412,15 @@ QMenu::separator {
                 except Exception as exc:
                     from sf_target_tick_store import CapacityError, RetainedCapacityError
                     if isinstance(exc, TimeoutError) and ticks.persistent:
-                        quote.target_revision = None
+                        if isinstance(quote, QuoteData):
+                            try:
+                                quote.target_revision = sf_config.alerts_revision(code)
+                            except Exception as revision_exc:
+                                quote.target_revision = None
+                                log_line_throttled(
+                                    "target.revision_lock_unavailable",
+                                    "target revision unavailable after config lock timeout: %r" %
+                                    (revision_exc,), "WARNING", 600)
                         try:
                             ticks.add_ordered(code, quote)
                         except RetainedCapacityError:
@@ -4360,10 +4432,8 @@ QMenu::separator {
                             raise
                         if ticks.unsaved_count():
                             self.target_store_warning.emit()
-                        log_line_throttled("target.revision_lock_unavailable",
-                                           "target revision lock unavailable; quote retained without revision",
-                                           "WARNING", 600)
-                        self.target_revision_warning.emit()
+                        if quote.target_revision is None:
+                            self.target_revision_warning.emit()
                     elif isinstance(exc, RetainedCapacityError):
                         log_line("target tick store full; quote retained in memory", "WARNING")
                         if not getattr(self, "_target_unsaved_warned", False):
@@ -4544,6 +4614,8 @@ QMenu::separator {
                         self._minute_fail = 0
                     return True
                 if self._is_trading_time():
+                    if minute_auction_waiting(code=code):
+                        return True
                     raise QuoteDataError("minute returned no valid points during trading")
                 return False          # 空返回：无有效点集，视为失败
             except Exception as exc:
@@ -5099,6 +5171,7 @@ QMenu::separator {
             # 留痕理由（AGENTS §6 第 9 条）：这里吞掉的可能是"行情应用写错名字"，
             # 静默等于"行情停更"且查无可查。log_line 已限流，热路径安全。
             log_line("poll apply error: %r" % (exc,), "WARNING")
+        self._refresh_quote_staleness()
         # 取消要**先于**结果应用：同批里既有「取消」又有回包时，用户的意思是不再等，
         # 让结果先跑就会弹一个他刚按掉的那一类框。
         # 五类 OTA 消息逐条兜：一类 handler 写错不该把其余四类的消息一起带走
@@ -5347,6 +5420,7 @@ QMenu::separator {
         # 兜底价存在的意义只是让界面不显示 "--"，它不是今天的成交价 ——
         # 拿它判定会让「跌到 X」在开盘前就被昨收误触发。
         self._real_price = new_price if quote_is_current(data) else 0.0
+        self._quote_stale = False
         self._price_is_fallback = not (new_price > 0 and market_status() is None
                                        and quote_is_current(data))
         try:
@@ -6520,7 +6594,9 @@ QMenu::separator {
             if oldest is None:
                 return True
             code, quote = oldest
-            if _normalize_code_6(code) == _normalize_code_6(self.code):
+            # 持久队列 code 带市场前缀；与行情投递侧保持同一归一化口径，
+            # 避免 sh000001 与 sz000001 被误当作同一只股票。
+            if _normalize_target_tick_code(code) == _normalize_target_tick_code(self.code):
                 return True
             if not self._targets_enabled():
                 return False

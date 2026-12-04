@@ -111,6 +111,22 @@ release_lock() {
     rmdir "$LOCK_DIR" 2>/dev/null || true
   fi
 }
+
+# hdiutil 会偶发先报 busy，第二次 detach 才成功；两次都失败则保留挂载点，
+# 让下一次重试和人工诊断都能看见现场，绝不假装已经卸载。
+detach_dmg_or_fail() {
+  local mountpoint="$1"
+  local attempt=0
+  while [ "$attempt" -lt 2 ]; do
+    if hdiutil detach -force "$mountpoint" >/dev/null 2>&1; then
+      return 0
+    fi
+    attempt=$((attempt + 1))
+  done
+  echo "!! DMG 卸载两次失败，挂载点保留在 ${mountpoint}；请处理后再重试" >&2
+  return 1
+}
+
 trap release_lock EXIT
 
 DO_INSTALL=1
@@ -571,41 +587,71 @@ chmod +x "$DMG_ROOT/$INSTALLER_BASE"
 [ -x "$DMG_ROOT/$INSTALLER_BASE" ] \
   || { echo "!! 卷内没备好 ${INSTALLER_BASE}，发版停在这里（否则用户只剩拖拽那条路）" >&2; exit 1; }
 # 给它做外观（自绘那枚"银灰驱动器 + 下箭头"图标 + 把 `.command` 从显示名里去掉）。
-# 为什么必须在发版链里做而不是手工：手工在 Finder 里贴的东西不进版本控制，下一轮重打包就没了，
-# 而它没了不会有任何地方报错 —— 用户看到的又会是一页写着 COMMAND 的文档缩略图。
-# 判据不是"贴过了"，是**读回来**：图标比像素，显示名读 NSURLLocalizedNameKey。
-# 两件事一次做完（同一个工具的默认动作），因为它们写的是同一条元数据的同一格 flags，
-# 分成两步调用就等于给"后一步踩掉前一步"留了位置。
-QT_QPA_PLATFORM=offscreen "$VENV_PY" tools/apply_installer_icon.py "$DMG_ROOT/$INSTALLER_BASE" \
-  || { echo "!! 卷内安装脚本的外观做不上或做完读不回来，发版停在这里" >&2; exit 1; }
-echo "   卷内一键安装脚本: ${INSTALLER_BASE}（已贴图标、已隐藏 .command 后缀，两项都读回核验）"
-
+# FinderInfo 必须在可写中间卷内写入，避免 srcfolder 复制在不同 macOS 主机上出现差异。
 # -volname 必须是 ASCII：中文卷标会让 hdiutil 报 "create failed - 无此文件或目录"
-# 输出文件名可以是中文，故直接以中文名生成，无需 mv
+# 先造可写 HFS+ 中间镜像。FinderInfo 必须写进这个卷内，而不是只写在 DMG_ROOT
+# 后直接压缩：不同 macOS 主机对 srcfolder 复制 FinderInfo 的保留行为并不一致。
+DMG_RW="$PROJ/build/${DMG_NAME}-V${VERSION}.rw.dmg"
 hdiutil create -ov -volname "Skyrocket_v${VERSION}" \
     -fs HFS+ -srcfolder "$DMG_ROOT" \
-    -format UDZO -imagekey zlib-level=9 \
-    "$DMG_OUT" >/dev/null
+    -format UDRW -imagekey zlib-level=9 \
+    "$DMG_RW" >/dev/null
+
+# 在最终镜像的可写卷内贴图标并隐藏后缀；卸载后才允许转换成只读 UDZO。
+DMG_RW_MNT="$PROJ/build/dmg_rw_mount_$STAMP"
+DMG_RW_APPLY_FAILED=0
+mkdir -p "$DMG_RW_MNT"
+if hdiutil attach -nobrowse -readwrite -mountpoint "$DMG_RW_MNT" "$DMG_RW" >/dev/null 2>&1; then
+  if QT_QPA_PLATFORM=offscreen "$VENV_PY" tools/apply_installer_icon.py \
+        "$DMG_RW_MNT/$INSTALLER_BASE" >/dev/null 2>&1; then
+    echo "   可写卷内一键安装脚本：${INSTALLER_BASE}（图标与隐藏后缀已写入最终镜像）"
+  else
+    DMG_RW_APPLY_FAILED=1
+  fi
+  if ! detach_dmg_or_fail "$DMG_RW_MNT"; then
+    exit 1
+  fi
+  rmdir "$DMG_RW_MNT" || { echo "!! 可写 DMG 挂载目录未能清理：$DMG_RW_MNT" >&2; exit 1; }
+  if [ "$DMG_RW_APPLY_FAILED" -eq 1 ]; then
+    echo "!! 可写卷内安装脚本外观写入失败，发版停在这里" >&2
+    exit 1
+  fi
+else
+  rmdir "$DMG_RW_MNT" 2>/dev/null || true
+  echo "!! 挂不上可写中间 DMG，卷内 FinderInfo 没有写入" >&2
+  exit 1
+fi
+
+# 输出文件名可以是中文，故直接以中文名生成，无需 mv。
+# 同版本候选重试时 convert 不覆盖既有输出；先保留它作可回退证据，再生成新字节。
+[ ! -e "$DMG_OUT" ] || mv "$DMG_OUT" "$PREV/dmg_out_${STAMP}.dmg"
+hdiutil convert "$DMG_RW" -format UDZO -imagekey zlib-level=9 \
+    -o "$DMG_OUT" >/dev/null
+mv "$DMG_RW" "$PREV/dmg_rw_$STAMP"
 mv "$DMG_ROOT" "$PREV/dmg_root_$STAMP"
 
-# 元数据能不能**活着进卷**是另一件事：HFS+ 支持它，但"支持"不是证据（UDZO 压缩、
-# -srcfolder 拷贝任何一步把它丢了，界面上就是退回那页 COMMAND 文档缩略图、后缀又露出来，
-# 且零报错）。所以挂上真产物，把那一枚脚本的图标与显示名都读回来一遍，再卸载。
+# 元数据能不能**活着进卷**是另一件事：最终 UDZO 挂上真产物，把那一枚脚本的图标与显示名都读回来一遍，再卸载。
 # 挂不上就停下，不猜它没问题。
 DMG_MNT="$PROJ/build/dmg_mount_$STAMP"
+DMG_CHECK_FAILED=0
 mkdir -p "$DMG_MNT"
 if hdiutil attach -nobrowse -readonly -mountpoint "$DMG_MNT" "$DMG_OUT" >/dev/null 2>&1; then
   if QT_QPA_PLATFORM=offscreen "$VENV_PY" tools/apply_installer_icon.py \
         "$DMG_MNT/$INSTALLER_BASE" --check >/dev/null 2>&1; then
     echo "   卷内外观复验：挂载真 DMG 读回图标与显示名通过"
   else
-    hdiutil detach -force "$DMG_MNT" >/dev/null 2>&1 || true
+    DMG_CHECK_FAILED=1
+  fi
+  if ! detach_dmg_or_fail "$DMG_MNT"; then
+    exit 1
+  fi
+  rmdir "$DMG_MNT" || { echo "!! 最终 DMG 挂载目录未能清理：$DMG_MNT" >&2; exit 1; }
+  if [ "$DMG_CHECK_FAILED" -eq 1 ]; then
     echo "!! 卷里的安装脚本外观不对（图标或隐藏后缀没能进 DMG）—— 这一版别发" >&2
     exit 1
   fi
-  hdiutil detach -force "$DMG_MNT" >/dev/null 2>&1 || true
-  rmdir "$DMG_MNT" 2>/dev/null || true
 else
+  rmdir "$DMG_MNT" 2>/dev/null || true
   echo "!! 挂不上刚做出来的 DMG，卷内外观这一条没验到 —— 停在这里，不猜它没问题" >&2
   exit 1
 fi

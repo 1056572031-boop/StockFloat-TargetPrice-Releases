@@ -175,6 +175,19 @@ def validate_frozen(root: Path, path: Path, expected_stage: str | None = None) -
     if not isinstance(identity, dict):
         raise ValueError("冻结候选缺少 candidate identity")
     candidate = release_anchor.validate_frozen_candidate(root, state)
+    source = state.get("source")
+    anchored_source = anchor["source_identity"]
+    if (not isinstance(source, dict) or state.get("version") != anchor["version"]
+            or source.get("head") != anchored_source.get("head")
+            or source.get("gate_fingerprint") != anchored_source.get("fingerprint")
+            or source.get("gate_input_count") != len(anchored_source["files"])):
+        raise ValueError("冻结发布状态版本或源码身份与 anchor 不一致")
+    if (type(state.get("generation")) is not int or state["generation"] < 0
+            or type(identity.get("candidate_generation")) is not int
+            or identity["candidate_generation"] != candidate["candidate_generation"]
+            or state["generation"] < candidate["candidate_generation"]
+            or identity.get("artifacts") != candidate["artifacts"]):
+        raise ValueError("冻结发布状态 generation 或候选冗余绑定不一致")
     if identity.get("candidate_digest") != release_anchor.candidate_digest(candidate):
         raise ValueError("冻结候选摘要不一致")
     expected_artifacts = {
@@ -727,13 +740,13 @@ def _complete_quality(record_path: Path, state: dict[str, Any]) -> dict[str, Any
 
 
 def finish(root: Path, path: Path, record_path: Path, readback: Path,
-           walkthrough: Path | None = None) -> dict[str, Any]:
+           walkthrough: Path | None = None, *, frozen: bool = False) -> dict[str, Any]:
     """Finish a historical release using its frozen source/artifact identity.
 
     Maintenance commits after publication must not invalidate a release that has
     already passed independent readback and real-device walkthrough checks.
     """
-    state = validate(root, path, "released_pending_acceptance")
+    state = validate_frozen(root, path, "released_pending_acceptance") if frozen else validate(root, path, "released_pending_acceptance")
     quality_reference = reference(record_path)
     manifest_reference = reference(record_path.with_suffix(".manifest.json"))
     record = _complete_quality(record_path, state)
@@ -816,7 +829,7 @@ def finish(root: Path, path: Path, record_path: Path, readback: Path,
 
     if "generation" in state:
         return _cas_transition(root, path, "released_pending_acceptance", state["generation"],
-                               "complete", update)
+                               "complete", update, frozen=frozen)
     _legacy_state(path, "released_pending_acceptance")
     return _cas_transition(root, path, "released_pending_acceptance", None,
                            "complete", update, historical=True)

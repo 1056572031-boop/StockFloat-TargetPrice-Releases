@@ -13,6 +13,8 @@ import targets
 from tests.test_minute_recovery_latency import _Host
 
 real_init_targets = window.FloatWindow._init_targets  # discipline-ok(R5): 构造期须替换，但恢复测试需调用真实入口。
+UNKNOWN_REVISION_SWEEP_START = 1000.0
+UNKNOWN_REVISION_AFTER_EXPIRY = UNKNOWN_REVISION_SWEEP_START + 16.0
 
 
 class TargetCommitRetry(_Host):
@@ -2219,6 +2221,10 @@ class TargetCommitRetry(_Host):
     def test_full_durable_queue_warns_when_quote_is_only_volatile(self):
         from PyQt6.QtWidgets import QToolTip
         from sf_quote_delivery import TargetTickBuffer
+        alert = targets.make_alert(targets.TARGET_DIR_ABOVE, 100.0)
+        alert["session_date"] = "2099-12-31"
+        alert["code"] = self.win.code
+        self._open_saved_panel([alert])
         ticks = TargetTickBuffer(persistent_path=os.path.join(self.tmp_path, "ticks.sqlite"),
                                  persistent_max_entries=1)
         self.win._target_ticks = ticks  # discipline-ok(R5): 使用容量受限的隔离队列。
@@ -2235,6 +2241,10 @@ class TargetCommitRetry(_Host):
         from PyQt6.QtWidgets import QToolTip
         from sf_quote_delivery import TargetTickBuffer
         from sf_target_tick_store import TargetTickStore
+        alert = targets.make_alert(targets.TARGET_DIR_ABOVE, 100.0)
+        alert["session_date"] = "2099-12-31"
+        alert["code"] = self.win.code
+        self._open_saved_panel([alert])
         ticks = TargetTickBuffer(persistent_path=os.path.join(self.tmp_path, "ticks.sqlite"),
                                  async_recovery=True, on_recovery=self.win._wake_ui)  # discipline-ok(R5): 使用窗口真实唤醒。
         self.win._target_ticks = ticks  # discipline-ok(R5): 使用隔离持久队列。
@@ -2259,6 +2269,10 @@ class TargetCommitRetry(_Host):
         from PyQt6.QtWidgets import QToolTip
         from sf_quote_delivery import TargetTickBuffer
         from sf_target_tick_store import TargetTickStore
+        alert = targets.make_alert(targets.TARGET_DIR_ABOVE, 100.0)
+        alert["session_date"] = "2099-12-31"
+        alert["code"] = self.win.code
+        self._open_saved_panel([alert])
         ticks = TargetTickBuffer(persistent_path=os.path.join(self.tmp_path, "ticks.sqlite"))
         self.win._target_ticks = ticks  # discipline-ok(R5): 使用隔离持久队列。
         self.win.running = True
@@ -2278,6 +2292,10 @@ class TargetCommitRetry(_Host):
         from PyQt6.QtWidgets import QToolTip
         from sf_quote_delivery import TargetTickBuffer
         from sf_target_tick_store import TargetTickStore
+        alert = targets.make_alert(targets.TARGET_DIR_ABOVE, 100.0)
+        alert["session_date"] = "2099-12-31"
+        alert["code"] = self.win.code
+        self._open_saved_panel([alert])
         ticks = TargetTickBuffer(persistent_path=os.path.join(self.tmp_path, "ticks.sqlite"))
         self.win._target_ticks = ticks  # discipline-ok(R5): 使用隔离的持久队列。
         self.win.running = True
@@ -2294,6 +2312,10 @@ class TargetCommitRetry(_Host):
         from PyQt6.QtWidgets import QToolTip
         from sf_quote_delivery import TargetTickBuffer
         from sf_target_tick_store import TargetTickStore
+        alert = targets.make_alert(targets.TARGET_DIR_ABOVE, 100.0)
+        alert["session_date"] = "2099-12-31"
+        alert["code"] = self.win.code
+        self._open_saved_panel([alert])
         ticks = TargetTickBuffer(persistent_path=os.path.join(self.tmp_path, "ticks.sqlite"))
         self.win._target_ticks = ticks  # discipline-ok(R5): 使用隔离的持久队列。
         self.win.running = True
@@ -2871,6 +2893,27 @@ class TargetCommitRetry(_Host):
         self.assertEqual(win._target_ticks._persistent_path,  # discipline-ok(R5): 验证默认路径。
                          os.path.join(self.tmp_path, "target_ticks.sqlite"))
 
+    def test_corrupt_persistent_store_recovery_holds_target_tick_lock(self):
+        path = os.path.join(self.tmp_path, "corrupt-lock.sqlite")
+        with open(path, "wb") as stream:
+            stream.write(b"not a sqlite database")
+        with mock.patch.dict(os.environ, {"SF_TARGET_TICKS_PATH": path}), \
+                mock.patch.object(sf_config, "target_tick_transaction",
+                                  wraps=sf_config.target_tick_transaction) as transaction:
+            win = self.track_widget(window.FloatWindow())
+        self.assertTrue(win._target_ticks.persistent)  # discipline-ok(R5): 验证恢复后仍接入真实持久队列。
+        transaction.assert_called_once_with()
+
+        path = os.path.join(self.tmp_path, "corrupt.sqlite")
+        with open(path, "wb") as stream:
+            stream.write(b"not a sqlite database")
+        with mock.patch.dict(os.environ, {"SF_TARGET_TICKS_PATH": path}), \
+                mock.patch.object(window, "log_line") as log:
+            win = self.track_widget(window.FloatWindow())
+        messages = [str(call.args[0]) for call in log.call_args_list]
+        self.assertTrue(win._target_ticks.persistent)  # discipline-ok(R5): 验证恢复后仍接入真实持久队列。
+        self.assertTrue(any("quarantined and recreated" in message for message in messages))
+
     def test_unavailable_persistent_store_notifies_user(self):
         from PyQt6.QtWidgets import QToolTip
         from sf_target_tick_store import TargetTickStore
@@ -3398,6 +3441,10 @@ except BlockingIOError:
         import threading
         import sf_quote
         from sf_quote_delivery import TargetTickBuffer
+        alert = targets.make_alert(targets.TARGET_DIR_ABOVE, 100.0)
+        alert["session_date"] = "2099-12-31"
+        alert["code"] = self.win.code
+        self._open_saved_panel([alert])
         ticks = TargetTickBuffer(persistent_path=os.path.join(self.tmp_path, "publisher-lock.sqlite"))
         self.win._target_ticks = ticks  # discipline-ok(R5): 注入隔离队列。
         quote = sf_quote.QuoteData({"code": self.win.code, "price": "101"})
@@ -3732,6 +3779,7 @@ except BlockingIOError:
         self.win.target_store_warning.connect(lambda: store_gap.append(True))
         quote = sf_quote.QuoteData({"code": self.win.code, "price": "101"}, "20261015145900")
         with mock.patch.object(sf_config, "config_transaction", side_effect=TimeoutError("held")), \
+                mock.patch.object(sf_config, "alerts_revision", side_effect=OSError("unreadable")), \
                 mock.patch.object(ticks, "add_ordered", side_effect=RetainedCapacityError("store full")), \
                 mock.patch.object(ticks, "unsaved_count", return_value=1), \
                 mock.patch.object(self.win, "_wake_ui"):  # discipline-ok(R5): 只挡唤醒
@@ -3739,6 +3787,81 @@ except BlockingIOError:
         self.assertEqual(paused, [True], "取不到目标版本必须告知一次")
         self.assertEqual(store_gap, [True], "没能落盘时缺口提示也要发一次")
         self.assertIsNone(quote.target_revision)
+
+    def test_revision_lock_timeout_recovers_revision_outside_config_lock(self):
+        """配置锁超时后，锁外成功读到修订号时不得把行情降级为未知版本。"""
+        import sf_quote
+        from sf_quote_delivery import TargetTickBuffer
+        self._isolated_config()
+        ticks = TargetTickBuffer(persistent_path=os.path.join(self.tmp_path, "timeout_recovered.sqlite"))
+        self.win._target_ticks = ticks  # discipline-ok(R5): 用真实持久队列观察锁外补读的入队结果。
+        paused = []
+        revision = ("epoch", 7, ("{}",))
+        self.win.target_revision_warning.connect(lambda: paused.append(True))
+        quote = sf_quote.QuoteData({"code": self.win.code, "price": "101"}, "20261015145900")
+        with mock.patch.object(sf_config, "config_transaction", side_effect=TimeoutError("held")), \
+                mock.patch.object(sf_config, "alerts_revision", return_value=revision), \
+                mock.patch.object(self.win, "_wake_ui"):  # discipline-ok(R5): 只挡UI唤醒，保留真实队列写入。
+            self.win._q_put(("quote", (self.win.code, quote)))  # discipline-ok(R5): 被测锁超时入口。
+        self.assertEqual(quote.target_revision, revision,
+                         "锁外修订号读取成功时，这笔行情必须保留确定版本")
+        self.assertEqual(paused, [], "锁外补读成功时不应误报修订号不可用")
+
+    def test_lock_timeout_revision_survives_unknown_expiry_and_real_consumption(self):
+        """F12：确定修订号的锁超时行情越过15秒剪枝窗后仍走真实目标判定。"""
+        import sf_quote
+        from sf_quote_delivery import TargetTickBuffer, UNKNOWN_REVISION_MAX_AGE_SEC
+        from sf_target_tick_store import TargetTickStore
+        now = datetime(2026, 10, 15, 10, 0, tzinfo=timezone(timedelta(hours=8)))
+        alert = targets.make_alert(targets.TARGET_DIR_ABOVE, 100.0, now=now)
+        alert["code"] = self.win.code
+        self._open_saved_panel([alert])
+        revision = sf_config.alerts_revision(self.win.code)
+        path = os.path.join(self.tmp_path, "f12-e2e.sqlite")
+        ticks = TargetTickBuffer(persistent_path=path)
+        self.win._target_ticks = ticks  # discipline-ok(R5): 复用真窗口与隔离持久队列。
+        self.win.running = True
+        self.win._target_revision_warned = False  # discipline-ok(R5): 重置被测窗口的版本告警闩锁，验证补读成功不误报。
+        warnings = []
+        self.win.target_revision_warning.connect(lambda: warnings.append(True))
+        self.track_patch(mock.patch.object(window, "_beijing_now", return_value=now))
+        self.track_patch(mock.patch.object(targets, "_beijing_now", return_value=now))
+        self.track_patch(mock.patch.object(window.FloatWindow, "_is_trading_time", return_value=True))
+        self.track_patch(mock.patch.object(self.win, "_apply_quote"))
+        quote = sf_quote.QuoteData({"code": self.win.code, "price": "101"}, "20261015100000")
+        quote.received_at = now
+        with mock.patch.object(sf_config, "config_transaction", side_effect=TimeoutError("held")), \
+                mock.patch.object(sf_config, "alerts_revision", return_value=revision), \
+                mock.patch.object(self.win, "_wake_ui"), \
+                mock.patch("sf_quote_delivery.quote_is_current", return_value=True):
+            self.win._q_put(("quote", (self.win.code, quote)))  # discipline-ok(R5): 真实生产入口触发锁外补读。
+        with TargetTickStore(path) as store:
+            stored = store.read(self.win.code)
+        self.assertEqual(len(stored), 1)
+        self.assertEqual(stored[0].quote.target_revision, revision)
+        self.assertEqual(stored[0].quote["price"], quote["price"])
+        self.assertEqual(stored[0].quote["code"], self.win.code)
+
+        def sweep_unknown(now):
+            return ticks.expire_unknown_revisions(now)
+
+        with mock.patch.object(window.time, "monotonic", return_value=UNKNOWN_REVISION_SWEEP_START):
+            self.assertEqual(sweep_unknown(UNKNOWN_REVISION_SWEEP_START), 0)
+        with mock.patch.object(window.time, "monotonic", return_value=UNKNOWN_REVISION_AFTER_EXPIRY):
+            self.assertEqual(sweep_unknown(UNKNOWN_REVISION_AFTER_EXPIRY), 0)
+        with TargetTickStore(path) as store:
+            self.assertEqual(store.unknown_revision_rows(), [],
+                             "非 None 修订号不能进入 unknown-revision 剪枝集合")
+            self.assertEqual(len(store.read(self.win.code)), 1,
+                             "跨过15秒窗口后确定版本行情仍须留在持久队列")
+
+        self.win._poll()  # discipline-ok(R5): 真实消费、版本校验、evaluate_tick 与确认删除路径。
+        self.ensure_qapp().processEvents()
+        self.assertEqual(warnings, [], "确定修订号行情不得误发 target_revision_warning")
+        self.assertEqual(real_load_alerts(self.win.code)[0]["state"], "hit")
+        self.assertEqual(sf_config.load_target_notification_outbox()[0]["code"], self.win.code)
+        with TargetTickStore(path) as store:
+            self.assertEqual(store.read(self.win.code), [], "真实目标判定成功后必须确认消费")
 
     def test_capacity_error_without_a_warning_channel_still_propagates(self):
         """轻量宿主没有信号时也不能吞掉容量异常，并且必须留下缺口日志。"""
@@ -3808,6 +3931,28 @@ except BlockingIOError:
         with mock.patch.object(self.win, "_targets_enabled", return_value=False):  # discipline-ok(R5): 关掉目标价开关只能改这个内部状态
             self.assertFalse(self.win._consume_old_target_tick(ticks))  # discipline-ok(R5): 被测的就是这个跨股逐笔入口
         self.assertEqual(ticks.acknowledged, [], "功能关闭时不能替它把行情判成已处理")
+
+    def test_market_prefix_distinguishes_same_six_digit_old_tick(self):
+        """sh000001 与 sz000001 必须作为不同股票处理，不能卡住当前股票队列。"""
+        self._isolated_config()
+        quote = self._old_quote()
+        self.win.code = "sh000001"  # discipline-ok(R5): 构造被测的跨市场同六码当前股票。
+        ticks = self._old_tick_stub(("sz000001", quote))
+        with mock.patch.object(self.win, "_targets_enabled", return_value=True):  # discipline-ok(R5): 驱动跨股逐笔消费路径。
+            self.assertTrue(self.win._consume_old_target_tick(ticks))  # discipline-ok(R5): 被测入口本身。
+        self.assertEqual(ticks.acknowledged, [quote],
+                         "不同市场同六码的旧 tick 必须被作为另一股票处理并消费")
+
+    def test_bj_four_digit_prefixed_old_tick_matches_bare_current_code(self):
+        """bj8307 是旧四位北交所形态，必须与当前裸 8307 视作同一股票。"""
+        self._isolated_config()
+        quote = self._old_quote()
+        self.win.code = "8307"  # discipline-ok(R5): 构造旧格式当前北交所代码。
+        ticks = self._old_tick_stub(("bj8307", quote))
+        with mock.patch.object(self.win, "_targets_enabled", return_value=True):  # discipline-ok(R5): 驱动同股队首判定。
+            self.assertTrue(self.win._consume_old_target_tick(ticks))  # discipline-ok(R5): 被测入口本身。
+        self.assertEqual(ticks.acknowledged, [],
+                         "同一北交所旧格式 tick 必须留给当前股票消费，而非跨股确认删除")
 
     def test_an_unknown_revision_tick_pauses_the_reminder_once(self):
         self._isolated_config()
@@ -4304,6 +4449,7 @@ with patch.object(w, "_beijing_now", return_value=datetime(2026, 10, 15, 15, 1, 
         self.win._target_ticks = ticks  # discipline-ok(R5): 使用隔离队列。
         quote = sf_quote.QuoteData({"code": self.win.code, "price": "101"}, "20261015100000")
         with mock.patch.object(sf_config, "config_transaction", side_effect=TimeoutError("busy")), \
+                mock.patch.object(sf_config, "alerts_revision", side_effect=OSError("unreadable")), \
                 mock.patch("sf_quote_delivery.quote_is_current", return_value=True), \
                 mock.patch.object(self.win, "_wake_ui"):
             self.win._q_put(("quote", (self.win.code, quote)))  # discipline-ok(R5): 锁失败仍保留行情。

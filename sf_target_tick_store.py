@@ -10,10 +10,134 @@ import json
 import math
 import os
 import sqlite3
+import tempfile
+import uuid
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 
 from sf_quote import QuoteData
+
+
+def is_corrupt_database_error(exc):
+    """Return whether SQLite explicitly reports a corrupt/non-database file."""
+    if not isinstance(exc, sqlite3.DatabaseError):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)
+    return isinstance(code, int) and (code & 0xff) in (
+        sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
+
+
+class StoreSchemaError(sqlite3.DatabaseError):
+    """The database opens, but is not a target-tick queue schema."""
+
+
+QUARANTINE_KEEP = 3
+_QUARANTINE_DIRNAME = "Skyrocket-行情库隔离件"
+
+
+def _quarantine_sidecars(path, quarantined):
+    for suffix in ("-journal", "-wal", "-shm"):
+        sidecar = path + suffix
+        if os.path.lexists(sidecar):
+            os.replace(sidecar, quarantined + suffix)
+
+
+def _move_quarantine_group(source, destination):
+    os.replace(source, destination)
+    for suffix in ("-journal", "-wal", "-shm"):
+        sidecar = source + suffix
+        if os.path.lexists(sidecar):
+            os.replace(sidecar, destination + suffix)
+
+
+def _prune_quarantine(path):
+    directory = os.path.dirname(path) or "."
+    prefix = os.path.basename(path) + ".corrupt-"
+    candidates = [os.path.join(directory, name)
+                  for name in os.listdir(directory)
+                  if name.startswith(prefix) and
+                  len(name) == len(prefix) + 32 and
+                  all(char in "0123456789abcdef" for char in name[len(prefix):])]
+    candidates.sort(key=lambda item: os.stat(item).st_mtime_ns, reverse=True)
+    staging = os.path.join(tempfile.gettempdir(), _QUARANTINE_DIRNAME)
+    os.makedirs(staging, mode=0o700, exist_ok=True)
+    for old in candidates[QUARANTINE_KEEP:]:
+        destination = os.path.join(staging, os.path.basename(old))
+        if os.path.lexists(destination):
+            destination = destination + "-" + uuid.uuid4().hex
+        _move_quarantine_group(old, destination)
+
+
+def quarantine_corrupt_database(path):
+    """Move a confirmed corrupt database and its SQLite sidecars aside."""
+    path = os.path.abspath(os.fspath(path))
+    quarantined = path + ".corrupt-" + uuid.uuid4().hex
+    os.replace(path, quarantined)
+    _quarantine_sidecars(path, quarantined)
+    _prune_quarantine(path)
+    return quarantined
+
+
+def is_recoverable_store_error(exc):
+    """Recognize explicit SQLite corruption or an incompatible queue schema."""
+    return isinstance(exc, StoreSchemaError) or is_corrupt_database_error(exc)
+
+
+def _validate_existing_database(path):
+    with open(path, "rb") as stream:
+        if stream.read(16) != b"SQLite format 3\x00":
+            raise StoreSchemaError("target tick database is not SQLite")
+    uri = "%s?mode=ro" % Path(path).resolve().as_uri()
+    connection = sqlite3.connect(uri, uri=True, timeout=0.05, isolation_level=None)
+    try:
+        connection.execute("PRAGMA query_only=ON")
+        columns = connection.execute("PRAGMA table_info(target_ticks)").fetchall()
+        expected = [("id", "INTEGER", 0, 1), ("code", "TEXT", 1, 0),
+                    ("payload", "TEXT", 1, 0), ("size", "INTEGER", 1, 0)]
+        actual = [(row[1], row[2].upper(), row[3], row[5]) for row in columns]
+        if actual != expected:
+            raise StoreSchemaError("target tick table schema mismatch")
+        definition = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'target_ticks'"
+        ).fetchone()
+        if not definition or "autoincrement" not in definition[0].lower():
+            raise StoreSchemaError("target tick table must use AUTOINCREMENT")
+        indexes = connection.execute("PRAGMA index_list(target_ticks)").fetchall()
+        if not any(row[1] == "target_ticks_code_id" for row in indexes):
+            raise StoreSchemaError("target tick index missing")
+        index_columns = connection.execute("PRAGMA index_info(target_ticks_code_id)").fetchall()
+        if [row[2] for row in index_columns] != ["code", "id"]:
+            raise StoreSchemaError("target tick index schema mismatch")
+        verdict = connection.execute("PRAGMA integrity_check('target_ticks')").fetchall()
+        if verdict != [("ok",)]:
+            raise StoreSchemaError("target tick integrity check failed")
+    finally:
+        connection.close()
+
+
+def open_or_recover(path):
+    """Validate a target-tick database, recovering only explicit corruption.
+
+    Return the quarantined path when recovery happened, otherwise ``None``.
+    Operational errors such as a lock, I/O failure, or a full disk propagate
+    and leave the original database untouched.
+    """
+    path = os.path.abspath(os.fspath(path))
+    try:
+        if os.path.exists(path):
+            _validate_existing_database(path)
+        else:
+            with TargetTickStore(path):
+                pass
+        return None
+    except Exception as exc:
+        if not is_recoverable_store_error(exc):
+            raise
+        quarantined = quarantine_corrupt_database(path)
+        with TargetTickStore(path):
+            pass
+        return quarantined
 
 
 class CapacityError(Exception):

@@ -44,9 +44,9 @@ MINUTE_URL = 'https://proxy.finance.qq.com/ifzqgtimg/appstock/app/minute/query?c
 SEARCH_URL = 'https://smartbox.gtimg.cn/s3/?v=2&q=%s&t=all'
 EASTMONEY_SEARCH_URL = 'https://searchapi.eastmoney.com/api/suggest/get?input=%s&type=14&token=%s&count=%s'
 EASTMONEY_TOKEN_DEFAULT = 'D43BF722C8E33BDC906FB84D85E326E8'
-APP_VERSION = '1.4.121'
+APP_VERSION = '1.4.122'
 # 强制更新协议的发布序号；由 tools/release_sequence.py 分配并由发布链核对账本。
-RELEASE_SEQUENCE = 2
+RELEASE_SEQUENCE = 3
 # PREFETCH_GAP / FORCE_GAP 从无副作用模块再导出，供产品常量兼容访问。
 # v1.3.52：测试隔离改为**自动生效**（不再只靠 run_tests.sh 设环境变量）
 #   实测：工程师直接敲 `python -m unittest tests.test_xxx` 会绕过 run_tests.sh 的
@@ -531,6 +531,8 @@ STAGING_PRUNE_DELAY_MS = 90000
 # ~57KB/s 的最坏档也要不了 20 分钟，所以一小时之外还躺在 updates/ 里的分片/断点状态，
 # 只可能是没有人在写的孤儿。
 STAGING_PRUNE_GRACE_SEC = 3600
+# 助手副本与交接回执不是下载中的残留；只在完整一周无人使用后挪入回收目录。
+STAGING_HELPER_GRACE_SEC = 7 * 24 * 3600
 # 一小时内改过的任何文件都当作"**可能正在写**"，一律不动：本机实测一次完整下载
 # 在上行 ~57KB/s 的最坏档要几分钟，正常档远短于此；一小时之后还躺在 staging 里的
 # 分片/断点状态，只可能是没有主人的孤儿。
@@ -732,9 +734,8 @@ SEARCH_RETRIES = 1              # 腾讯主搜索重试次数（原 HTTP_RETRIES
 SEARCH_BJ_TIMEOUT = 3.0         # 东财北交所兜底超时（秒，原 6）
 SEARCH_CACHE_TTL = 300.0        # 搜索结果缓存有效期（秒）
 SEARCH_CACHE_MAX = 64           # 缓存条目上限（LRU）
-# 2026 A 股休市日期（来源：沪深北交易所 2025-12-22 公告）。按公告的连续休市区间逐日列出，
-# 其中有 14 天本身落在周末（周末另由交易时段判断排除，重复列出不影响结果）。
-# 内置表只覆盖 2026 年；其他年份由 sf_calendar 另行查询，见该模块说明。
+# 2026、2027 A 股休市日期。2027 表来源：国务院办公厅国办发明电〔2026〕10 号；
+# 调休上班日均为周末，A 股照常休市，故按七段放假区间完整列出。
 TRADING_HOLIDAYS_2026 = {
     "2026-01-01", "2026-01-02", "2026-01-03",
     "2026-02-15", "2026-02-16", "2026-02-17", "2026-02-18", "2026-02-19",
@@ -746,5 +747,15 @@ TRADING_HOLIDAYS_2026 = {
     "2026-10-01", "2026-10-02", "2026-10-03", "2026-10-04",
     "2026-10-05", "2026-10-06", "2026-10-07",
 }
-# 统一别名：跨年补上下一年度休市日后，只需把这里指向新的年度集合。
-TRADING_HOLIDAYS = TRADING_HOLIDAYS_2026
+TRADING_HOLIDAYS_2027 = {
+    "2027-01-01", "2027-01-02", "2027-01-03",
+    "2027-02-05", "2027-02-06", "2027-02-07", "2027-02-08", "2027-02-09",
+    "2027-02-10", "2027-02-11", "2027-02-12", "2027-02-13",
+    "2027-04-03", "2027-04-04", "2027-04-05",
+    "2027-05-01", "2027-05-02", "2027-05-03", "2027-05-04", "2027-05-05",
+    "2027-06-09", "2027-09-15",
+    "2027-10-01", "2027-10-02", "2027-10-03", "2027-10-04", "2027-10-05",
+    "2027-10-06", "2027-10-07",
+}
+BUILTIN_HOLIDAY_YEARS = (2026, 2027)
+TRADING_HOLIDAYS = TRADING_HOLIDAYS_2026 | TRADING_HOLIDAYS_2027

@@ -277,13 +277,26 @@ class InstallerBranchCase(SFCase):
         thread = threading.Thread(target=_run)
         thread.start()
         time.sleep(1.5)
-        VIP.kill_by_path("sleep " + marker)     # 模拟用户在这一刻退出旧版
+        launcher = old / "Contents" / "MacOS" / old.stem
+        VIP.kill_by_path(str(launcher))
+        self.assertTrue(self._wait_for_path_gone(str(launcher), timeout=5.0),
+                        "模拟用户退出后，包内启动器必须已经消失，不能污染安装器下一次运行态扫描")
         thread.join(60)
         self.assertFalse(thread.is_alive(), "等待循环没能收尾")
         proc = result["proc"]
         self.assertEqual(proc.returncode, 0, self.out(proc))
         self.assertIn("旧版已退出，继续安装", self.out(proc))
         self.assertEqual(VIP.installed_version(self.target / VIP.CURRENT_APP_NAME), NEW_GEN)
+
+    def _wait_for_path_gone(self, fragment: str, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            out = subprocess.run(["/usr/bin/pgrep", "-f", fragment], capture_output=True,
+                                 text=True, errors="replace").stdout
+            if not out.split():
+                return True
+            time.sleep(0.05)
+        return False
 
     def _wait_for_marker(self, marker: str, timeout: float) -> bool:
         deadline = time.monotonic() + timeout

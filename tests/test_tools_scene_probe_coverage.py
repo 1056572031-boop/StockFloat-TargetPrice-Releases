@@ -207,6 +207,85 @@ class GlassAuditCase(SFCase):
         with mock.patch.object(GLASS, "watch", return_value=0):
             self.assertEqual(GLASS.main(["--watch", "1", "--json"]), 0)
 
+    def test_watch_report_rejects_short_samples_and_classifies_motion_verdicts(self):
+        code, report = GLASS.watch_report([])
+        self.assertEqual(code, 1)
+        self.assertEqual(report["frames"], 0)
+
+        stable = [(0.0, 41.0, 10.0, 20.0, 42.0, 10.0, 20.0)] * 6
+        code, report = GLASS.watch_report(stable)
+        self.assertEqual(code, 0)
+        self.assertIn("没真的拖动", report["verdict"])
+
+        stuck = [(0.0, 41.0, 10.0, 20.0, 42.0, 10.0, 20.0),
+                 (8.0, 41.0, 40.0, 20.0, 42.0, 10.0, 20.0)] * 70
+        code, report = GLASS.watch_report(stuck)
+        self.assertEqual(code, 0)
+        self.assertFalse(report["self_healed"])
+        self.assertIn("永久脱节", report["verdict"])
+
+    def test_watch_reports_insufficient_pairs_without_claiming_a_desync_verdict(self):
+        quartz = types.SimpleNamespace(
+            kCGWindowListOptionOnScreenOnly=1,
+            kCGNullWindowID=0,
+            CGWindowListCopyWindowInfo=lambda *_: [],
+        )
+        clock = iter([0.0, 1.0])
+        output = io.StringIO()
+        with mock.patch.dict(sys.modules, {"Quartz": quartz}), \
+                mock.patch.object(GLASS.time, "perf_counter", side_effect=lambda: next(clock)), \
+                mock.patch.object(GLASS.time, "sleep"), \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(GLASS.watch(0.5, "Skyrocket", gap_s=0.0), 1)
+        self.assertIn("只采到 0 帧", output.getvalue())
+
+    def test_watch_distinguishes_no_drag_self_heal_and_permanent_desync(self):
+        def run_watch(frames):
+            quartz = types.SimpleNamespace(
+                kCGWindowListOptionOnScreenOnly=1,
+                kCGNullWindowID=0,
+                CGWindowListCopyWindowInfo=lambda *_: next(frames))
+            tick = [0.0]
+
+            def clock():
+                tick[0] += 0.01
+                return tick[0]
+
+            out = io.StringIO()
+            with mock.patch.dict(sys.modules, {"Quartz": quartz}), \
+                    mock.patch.object(GLASS.time, "perf_counter", side_effect=clock), \
+                    mock.patch.object(GLASS.time, "sleep"), \
+                    contextlib.redirect_stdout(out):
+                code = GLASS.watch(0.20, "Skyrocket", gap_s=0.0)
+            text = out.getvalue()
+            report, _ = json.JSONDecoder().raw_decode(text[text.find("{"):])
+            return code, report
+
+        def pair(content_x, glass_x):
+            return [
+                {"kCGWindowOwnerName": "Skyrocket", "kCGWindowNumber": 41,
+                 "kCGWindowBounds": {"X": content_x, "Y": 20, "Width": 300, "Height": 200}},
+                {"kCGWindowOwnerName": "Skyrocket", "kCGWindowNumber": 42,
+                 "kCGWindowBounds": {"X": glass_x, "Y": 20, "Width": 300, "Height": 200}},
+            ]
+
+        no_drag = iter([pair(10, 10)] * 40)
+        code, report = run_watch(no_drag)
+        self.assertEqual(code, 0)
+        self.assertIn("没真的拖动", report["verdict"])
+
+        healed = iter([pair(10, 10), pair(40, 40), pair(40, 40)] * 20)
+        code, report = run_watch(healed)
+        self.assertEqual(code, 0)
+        self.assertTrue(report["self_healed"])
+        self.assertIn("已对齐", report["verdict"])
+
+        stuck = iter([pair(10, 10), pair(40, 10), pair(40, 10)] * 20)
+        code, report = run_watch(stuck)
+        self.assertEqual(code, 0)
+        self.assertFalse(report["self_healed"])
+        self.assertIn("永久脱节", report["verdict"])
+
 
 class ColdstartBenchCase(SFCase):
     def test_dedup_preserves_order_and_normalizes_tuples(self):

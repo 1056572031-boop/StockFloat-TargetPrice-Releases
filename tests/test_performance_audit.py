@@ -3,6 +3,7 @@ import datetime
 import contextlib
 import io
 import json
+import os
 from types import SimpleNamespace
 import tempfile
 from pathlib import Path
@@ -287,3 +288,21 @@ class TestPowerProbeValidity(SFCase):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
             performance_audit.main(["--iterations", "0"])
         self.assertEqual(raised.exception.code, 2)
+
+    def test_offscreen_measurement_returns_render_search_and_machine_boundary_evidence(self):
+        keys = ("SF_CONFIG_PATH", "SF_LAST_QUOTE_PATH", "SF_LOG_PATH", "SF_SINGLE_SOCK",
+                "SF_UNIVERSE_PATH", "SF_UNIVERSE_DISABLE", "QT_QPA_PLATFORM")
+        before = {key: os.environ.get(key) for key in keys}
+        try:
+            result = performance_audit.measure(1, 1)
+        finally:
+            for key, value in before.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+        self.assertEqual(result["schema"], 1)
+        self.assertIn("chart_241", result["benchmarks"])
+        self.assertIn("search_fuzzy_6000_limit8", result["benchmarks"])
+        self.assertTrue(result["pixels"])
+        self.assertTrue(any("not WindowServer" in item for item in result["limits"]))

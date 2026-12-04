@@ -34,6 +34,8 @@ try:
 except ImportError:                                     # pragma: no cover
     from tests._base import SFCase                     # noqa: E402
 
+import test_runner as runner                           # noqa: E402
+
 # 在这里跑的 = 离线/临时目录判据自检：不 mount 卷、不装 app、不起真实 GUI/摄像头/发布动作。
 # 个别工具会调用本机 AppKit/Vision 或扩展属性，但输入和落点都在临时目录；这只验证判据形状，
 # 不替代真实安装版、摄像头、玻璃层、DMG 或发布链验收。
@@ -108,6 +110,7 @@ class ChainToolSelfTestsRunInProcess(SFCase):
     这些工具自己反复防的那类事，这里用同一把尺子量它们。
     """
 
+    @runner.test_timeout(180.0)
     def test_every_listed_tool_self_test_runs_in_the_parent_process(self):
         failures = []
         for name in IN_SUITE:
@@ -126,6 +129,10 @@ class ChainToolSelfTestsRunInProcess(SFCase):
             if rc != 0:
                 failures.append("%s: rc=%r\n%s" % (name, rc, (out.getvalue() + err.getvalue())[-500:]))
         self.assertEqual(failures, [], "链上工具主进程自检失败：%s" % failures)
+
+    def test_parent_process_self_test_has_temporary_git_budget(self):
+        method = type(self).test_every_listed_tool_self_test_runs_in_the_parent_process
+        self.assertEqual(method._sf_timeout, 180.0)  # discipline-ok(R5): 预算契约必须读取动态测试方法的私有超时元数据。
 
     def test_every_listed_tool_exposes_a_self_test(self):
         missing = []

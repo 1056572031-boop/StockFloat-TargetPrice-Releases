@@ -1118,13 +1118,13 @@ class RenderMixin:
             else:
                 name, code = "加载中...", ""
                 no_quote = True
-            # 网络连续失败时名称栏提示"网络异常"（价格显示最后成功值）
-            net_bad = not self._net_ok
+            # 连续网络失败或已展示行情自然过期时，价格保留最后成功值但明确标为不可当实时用。
+            net_bad = not self._net_ok or getattr(self, "_quote_stale", False)
             _loading_note("header", no_quote and not net_bad)
             if net_bad:
                 name = "网络异常"
-                # 2.0 v1.2.0：断网时附加最近一次成功行情更新时间（放不下则省略时间）
-                if self._last_ok_time:
+                # 分时滞后标签占名称右侧时只显示统一状态，避免时刻文本被截断。
+                if self._last_ok_time and not getattr(self, "_minute_stale", False):
                     cand = "网络异常 %s" % self._last_ok_time
                     if self._fm(self._font(FONT, FONT_NAME, QFont.Weight.Bold)).horizontalAdvance(cand) <= w - W_NAME - 4:
                         name = cand

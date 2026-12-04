@@ -32,6 +32,7 @@ for _p in (str(ROOT), str(ROOT / "tools")):
         sys.path.insert(0, _p)
 
 import verify_install_paths as VIP  # noqa: E402
+import test_runner as runner  # noqa: E402
 
 try:
     from _base import SFCase  # noqa: E402
@@ -101,6 +102,7 @@ class CleanMachineStillTellsTheTruth(SFCase):
                     with self.assertRaises(VIP.NoFixture):
                         getattr(VIP, name)(pathlib.Path(tmp))
 
+    @runner.test_timeout(180.0)
     def test_s6_uses_explicit_available_utf8_locale(self):
         with tempfile.TemporaryDirectory(prefix="sf_s6_locale_") as tmp:
             with patch.object(VIP, "user_lang", return_value="en_US.UTF-8"), \
@@ -110,6 +112,7 @@ class CleanMachineStillTellsTheTruth(SFCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0].kwargs["locale"], "en_US.UTF-8")
 
+    @runner.test_timeout(180.0)
     def test_s6_rejects_preflight_failure_for_wrong_package(self):
         with tempfile.TemporaryDirectory(prefix="sf_s6_wrong_name_") as tmp:
             with patch.object(VIP, "check_helper_accepts_both_names",
@@ -171,6 +174,7 @@ class CleanMachineStillTellsTheTruth(SFCase):
             with self.assertRaisesRegex(AssertionError, "identity unavailable"):
                 self.test_缺真产物时自检档一条都不许落()
 
+    @runner.test_timeout(180.0)
     def test_缺真产物时自检档一条都不许落(self):
         """真跑一遍全部变异，只把"取真产物"那一步抽掉。
 

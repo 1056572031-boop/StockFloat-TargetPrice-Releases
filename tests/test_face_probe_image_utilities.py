@@ -189,6 +189,267 @@ class ImageProbeCliCase(SFCase):
                 mock.patch("sys.stdout", new_callable=io.StringIO):
             self.assertEqual(vfp.run_image(image.name), 1)
 
+    def test_image_probe_reports_foundation_import_failure_as_skip(self):
+        image = self.tmp / "frame.png"
+        image.write_bytes(b"fixture")
+        classes = {"VNDetectFaceRectanglesRequest": object(),
+                   "VNImageRequestHandler": object()}
+        original_import = __import__("builtins").__import__
+
+        def reject_foundation(name, *args, **kwargs):
+            if name == "Foundation":
+                raise ImportError("Foundation unavailable")
+            return original_import(name, *args, **kwargs)
+
+        with mock.patch.object(vfp.sf_presence, "_load_frameworks", return_value=(classes, "")), \
+                mock.patch("builtins.__import__", side_effect=reject_foundation), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(vfp.run_image(str(image)), 2)
+        self.assertIn("Foundation", out.getvalue())
+
+    def test_image_probe_rejects_missing_vision_handler(self):
+        class Request:
+            def alloc(self):
+                return self
+
+            def init(self):
+                return self
+
+        class Handler:
+            def alloc(self):
+                return self
+
+            def initWithURL_options_(self, _url, _options):
+                return None
+
+        image = self.tmp / "frame.png"
+        image.write_bytes(b"fixture")
+        classes = {"VNDetectFaceRectanglesRequest": Request(),
+                   "VNImageRequestHandler": Handler()}
+        foundation = types.ModuleType("Foundation")
+        foundation.NSURL = types.SimpleNamespace(fileURLWithPath_=lambda path: path)
+        with mock.patch.object(vfp.sf_presence, "_load_frameworks", return_value=(classes, "")), \
+                mock.patch.dict(sys.modules, {"Foundation": foundation}), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(vfp.run_image(str(image)), 1)
+        self.assertIn("handler 构造失败", out.getvalue())
+
+    def test_image_probe_reports_success_from_product_face_count(self):
+        class Request:
+            def alloc(self):
+                return self
+
+            def init(self):
+                return self
+
+            def results(self):
+                return [object(), object()]
+
+        class Handler:
+            def alloc(self):
+                return self
+
+            def initWithURL_options_(self, _url, _options):
+                return self
+
+            def performRequests_error_(self, _requests, _error):
+                return True
+
+        image = self.tmp / "frame.png"
+        image.write_bytes(b"fixture")
+        classes = {"VNDetectFaceRectanglesRequest": Request(),
+                   "VNImageRequestHandler": Handler()}
+        foundation = types.ModuleType("Foundation")
+        foundation.NSURL = types.SimpleNamespace(fileURLWithPath_=lambda path: path)
+        with mock.patch.object(vfp.sf_presence, "_load_frameworks", return_value=(classes, "")), \
+                mock.patch.dict(sys.modules, {"Foundation": foundation}), \
+                mock.patch.object(vfp.sf_presence, "count_faces", return_value=2), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(vfp.run_image(str(image), expect_min=2), 0)
+        self.assertIn("结论：通过", out.getvalue())
+
+    def test_image_probe_keeps_running_when_confidence_bridge_fails(self):
+        class Observation:
+            def confidence(self):
+                raise RuntimeError("bridge changed")
+
+        class Request:
+            def alloc(self):
+                return self
+
+            def init(self):
+                return self
+
+            def results(self):
+                return [Observation()]
+
+        class Handler:
+            def alloc(self):
+                return self
+
+            def initWithURL_options_(self, _url, _options):
+                return self
+
+            def performRequests_error_(self, _requests, _error):
+                return True
+
+        image = self.tmp / "frame.png"
+        image.write_bytes(b"fixture")
+        classes = {"VNDetectFaceRectanglesRequest": Request(),
+                   "VNImageRequestHandler": Handler()}
+        foundation = types.ModuleType("Foundation")
+        foundation.NSURL = types.SimpleNamespace(fileURLWithPath_=lambda path: path)
+        with mock.patch.object(vfp.sf_presence, "_load_frameworks", return_value=(classes, "")), \
+                mock.patch.dict(sys.modules, {"Foundation": foundation}), \
+                mock.patch.object(vfp.sf_presence, "count_faces", return_value=1), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(vfp.run_image(str(image), expect_min=1), 0)
+        self.assertIn("读不到 confidence", out.getvalue())
+
+
+class PrepareAndDetectCase(SFCase):
+    """曲线编排共用的 Vision 准备边界，全部用合成请求对象，不触发真实 Vision。"""
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="face-probe-prepare-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        self.image = self.tmp / "frame.png"
+        self.image.write_bytes(b"fixture")
+
+    @staticmethod
+    def _foundation():
+        return types.SimpleNamespace(
+            NSURL=types.SimpleNamespace(fileURLWithPath_=lambda path: path))
+
+    @staticmethod
+    def _face(confidence, x):
+        return types.SimpleNamespace(
+            confidence=lambda: confidence,
+            boundingBox=lambda: ((x, 0.2), (0.2, 0.3)))
+
+    @staticmethod
+    def _classes(faces=(), accepted=True, handler=True):
+        request = types.SimpleNamespace()
+        request.alloc = lambda: request
+        request.init = lambda: request
+        request.results = lambda: list(faces)
+        response = types.SimpleNamespace()
+        response.alloc = lambda: response
+        response.initWithURL_options_ = lambda _url, _options: response if handler else None
+        response.performRequests_error_ = lambda _requests, _error: accepted
+        return {"VNDetectFaceRectanglesRequest": request,
+                "VNImageRequestHandler": response}
+
+    def test_prepare_rejects_missing_framework_asset_and_vision_result(self):
+        with mock.patch.object(vfp.sf_presence, "_load_frameworks", return_value=(None, "missing")):
+            env, why = vfp._prepare(str(self.image))  # discipline-ok(R5): tested probe preparation boundary
+        self.assertIsNone(env)
+        self.assertIn("系统框架不可用", why)
+
+        with mock.patch.object(vfp.sf_presence, "_load_frameworks", return_value=(self._classes(), "")):
+            env, why = vfp._prepare(str(self.tmp / "missing.png"))  # discipline-ok(R5): tested probe preparation boundary
+        self.assertIsNone(env)
+        self.assertIn("素材图不存在", why)
+
+        with mock.patch.object(vfp.sf_presence, "_load_frameworks", return_value=(self._classes(accepted=False), "")), \
+                mock.patch.dict(sys.modules, {"Foundation": self._foundation()}):
+            env, why = vfp._prepare(str(self.image))  # discipline-ok(R5): tested probe preparation boundary
+        self.assertIsNone(env)
+        self.assertIn("Vision", why)
+
+    def test_prepare_sorts_two_detected_faces_by_left_edge(self):
+        classes = self._classes([self._face(0.8, 0.7), self._face(0.9, 0.1)])
+        with mock.patch.object(vfp.sf_presence, "_load_frameworks", return_value=(classes, "")), \
+                mock.patch.dict(sys.modules, {"Foundation": self._foundation()}):
+            env, why = vfp._prepare(str(self.image))  # discipline-ok(R5): tested probe preparation boundary
+        self.assertEqual(why, "")
+        self.assertEqual(env["boxes"], [(0.9, 0.1, 0.2), (0.8, 0.7, 0.2)])
+
+    def test_detect_fails_closed_and_keeps_confidence_bridge_failures_visible(self):
+        classes = self._classes(accepted=False)
+        with mock.patch.dict(sys.modules, {"Foundation": self._foundation()}):
+            self.assertEqual(vfp._detect(classes, self.image), (0, 0, []))  # discipline-ok(R5): tested probe detection boundary
+
+        broken = types.SimpleNamespace(confidence=lambda: (_ for _ in ()).throw(RuntimeError("bridge")))
+        classes = self._classes([broken], accepted=True)
+        with mock.patch.dict(sys.modules, {"Foundation": self._foundation()}), \
+                mock.patch.object(vfp.sf_presence, "count_faces", return_value=1):
+            self.assertEqual(vfp._detect(classes, self.image), (1, 1, [-1.0]))  # discipline-ok(R5): tested probe detection boundary
+
+
+class CurveOrchestrationCase(SFCase):
+    """三档曲线的控制流：合成绘制/检测结果，真实 Vision 与 AppKit 像素验证仍属实机专项。"""
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="face-probe-curve-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        self.image = self.tmp / "frame.png"
+        self.image.write_bytes(b"fixture")
+        self.env = {"cls": object(), "src": self.image,
+                    "boxes": [(0.9, 0.1, 0.2), (0.8, 0.6, 0.2)]}
+        self.pixels = bytearray(vfp.CANVAS_W * vfp.CANVAS_H * 4)
+
+    def test_edge_orchestration_requires_near_half_faces_and_excludes_far_faces(self):
+        detected = [(2, 2, [0.9])] * 15 + [(1, 1, [0.7])] * 3
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(vfp, "_prepare", return_value=(dict(self.env), "")))
+            stack.enter_context(mock.patch.object(vfp, "_tmpdir", return_value=self.tmp))
+            stack.enter_context(mock.patch.object(vfp, "_draw", return_value=self.image))
+            stack.enter_context(mock.patch.object(vfp, "_png_read",
+                                                   return_value=(vfp.CANVAS_W, vfp.CANVAS_H, self.pixels)))
+            stack.enter_context(mock.patch.object(vfp, "_png_write", side_effect=lambda path, *_: path))
+            stack.enter_context(mock.patch.object(vfp, "_noise", side_effect=lambda pixels, _sigma: pixels))
+            stack.enter_context(mock.patch.object(vfp, "_draw_two", return_value=self.image))
+            stack.enter_context(mock.patch.object(vfp, "_detect", side_effect=detected))
+            out = stack.enter_context(mock.patch("sys.stdout", new_callable=io.StringIO))
+            self.assertEqual(vfp.run_edge(str(self.image)), 0)
+        self.assertIn("贴边弱闸门结论：通过", out.getvalue())
+
+    def test_near_and_lowlight_orchestration_return_failures_from_product_judges(self):
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(vfp, "_prepare", return_value=(dict(self.env), "")))
+            stack.enter_context(mock.patch.object(vfp, "_tmpdir", return_value=self.tmp))
+            stack.enter_context(mock.patch.object(vfp, "_draw_two", return_value=self.image))
+            stack.enter_context(mock.patch.object(vfp, "_detect", side_effect=[(2, 2, [])] * 7 + [(1, 1, [])] * 4))
+            out = stack.enter_context(mock.patch("sys.stdout", new_callable=io.StringIO))
+            self.assertEqual(vfp.run_near(str(self.image)), 0)
+        self.assertIn("距离结论：通过", out.getvalue())
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(vfp, "_prepare", return_value=(dict(self.env), "")))
+            stack.enter_context(mock.patch.object(vfp, "_tmpdir", return_value=self.tmp))
+            stack.enter_context(mock.patch.object(vfp, "_draw", return_value=self.image))
+            stack.enter_context(mock.patch.object(vfp, "_png_read",
+                                                   return_value=(vfp.CANVAS_W, vfp.CANVAS_H, self.pixels)))
+            stack.enter_context(mock.patch.object(vfp, "_png_write", side_effect=lambda path, *_: path))
+            stack.enter_context(mock.patch.object(vfp, "_noise", side_effect=lambda pixels, _sigma: pixels))
+            stack.enter_context(mock.patch.object(vfp, "_box_blur", side_effect=lambda pixels, *_: pixels))
+            stack.enter_context(mock.patch.object(vfp, "_detect", side_effect=[(2, 2, [])] * 6 + [(3, 2, [])]))
+            out = stack.enter_context(mock.patch("sys.stdout", new_callable=io.StringIO))
+            self.assertEqual(vfp.run_lowlight(str(self.image)), 1)
+        self.assertIn("暗光结论：不通过", out.getvalue())
+
+    def test_darkness_check_uses_measured_mean_bounds(self):
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(vfp, "_prepare", return_value=(dict(self.env), "")))
+            stack.enter_context(mock.patch.object(vfp, "_tmpdir", return_value=self.tmp))
+            stack.enter_context(mock.patch.object(vfp, "_draw", return_value=self.image))
+            stack.enter_context(mock.patch.object(vfp, "_png_read",
+                                                   return_value=(vfp.CANVAS_W, vfp.CANVAS_H, self.pixels)))
+            stack.enter_context(mock.patch.object(vfp, "_mean", side_effect=[100.0, 50.0, 25.0, 6.0]))
+            self.assertEqual(vfp._check_darkness(), [])  # discipline-ok(R5): tested probe darkness control-flow boundary
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(vfp, "_prepare", return_value=(dict(self.env), "")))
+            stack.enter_context(mock.patch.object(vfp, "_tmpdir", return_value=self.tmp))
+            stack.enter_context(mock.patch.object(vfp, "_draw", return_value=self.image))
+            stack.enter_context(mock.patch.object(vfp, "_png_read",
+                                                   return_value=(vfp.CANVAS_W, vfp.CANVAS_H, self.pixels)))
+            stack.enter_context(mock.patch.object(vfp, "_mean", side_effect=[100.0, 90.0, 25.0, 6.0]))
+            self.assertTrue(vfp._check_darkness())  # discipline-ok(R5): tested probe darkness control-flow boundary
+
 
 class _SeenBox:
     """检测框替身：只有 confidence() 与 boundingBox()，形状同 PyObjC 桥出来的。"""

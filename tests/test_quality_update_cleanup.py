@@ -64,6 +64,59 @@ class UpdateCleanupQualityTests(SFCase):
         for name in ("update-result.json", "update_helper-test.sh", "notes.txt"):
             self.assertIsNone(sf_update.residue_reason(name, 3601, "current"))
 
+    def test_week_old_helper_and_handoff_ack_require_strict_shapes(self):
+        now = 1_800_000_000.0
+        week = 7 * 24 * 3600
+        old_ns = int((now - week - 1) * 1_000_000_000)
+        fresh_ns = int((now - 1) * 1_000_000_000)
+        old_helper = "update_helper-%019d.sh" % old_ns
+        fresh_helper = "update_helper-%019d.sh" % fresh_ns
+        old_ack = "handoff-0123456789abcdef0123456789abcdef.ack.json"
+
+        self.assertEqual(sf_update.residue_reason(
+            old_helper, 10 ** 9, "current", now=now), "old-helper")
+        self.assertIsNone(sf_update.residue_reason(
+            fresh_helper, 10 ** 9, "current", now=now))
+        self.assertIsNone(sf_update.residue_reason(
+            old_helper, 10 ** 9, "current"),
+            "without now the new helper shape must remain unrecognized")
+        self.assertIsNone(sf_update.residue_reason(
+            "update_helper-1234567890.sh", 10 ** 9, "current", now=now),
+            "ten-digit legacy helper names must remain unrecognized")
+        self.assertEqual(sf_update.residue_reason(
+            old_ack, week + 1, "current", now=now), "old-handoff-ack")
+        self.assertIsNone(sf_update.residue_reason(
+            old_ack, week - 1, "current", now=now))
+
+    def test_prune_uses_helper_name_time_but_ack_mtime(self):
+        now = 1_800_000_000.0
+        week = 7 * 24 * 3600
+        old_ns = int((now - week - 1) * 1_000_000_000)
+        fresh_ns = int((now - 1) * 1_000_000_000)
+        old_helper = "update_helper-%019d.sh" % old_ns
+        fresh_helper = "update_helper-%019d.sh" % fresh_ns
+        old_ack = "handoff-0123456789abcdef0123456789abcdef.ack.json"
+        with tempfile.TemporaryDirectory() as root:
+            staging, destination = Path(root) / "updates", Path(root) / "recovery"
+            staging.mkdir()
+            for name in (old_helper, fresh_helper, old_ack):
+                (staging / name).write_text("artifact", encoding="ascii")
+            ancient = now - 30 * 24 * 3600
+            os.utime(staging / fresh_helper, (ancient, ancient))
+            os.utime(staging / old_ack, (now - week - 1, now - week - 1))
+            with mock.patch.object(sf_update, "UPDATE_STAGING_DIR", str(staging)), \
+                    mock.patch.object(sf_update.time, "time", return_value=now):
+                report = sf_update.prune_staging_residue(
+                    installed_version="current", dest_root=str(destination))
+            self.assertTrue((staging / fresh_helper).exists(),
+                            "a new helper copy is retained despite an old mtime")
+            self.assertFalse((staging / old_helper).exists())
+            self.assertFalse((staging / old_ack).exists())
+            self.assertTrue((destination / old_helper).is_file())
+            self.assertTrue((destination / old_ack).is_file())
+            self.assertEqual({item["name"] for item in report["moved"]},
+                             {old_helper, old_ack})
+
     def test_prune_preserves_sequenced_cached_package_and_resume_parts(self):
         with tempfile.TemporaryDirectory() as root:
             staging = Path(root) / "updates"

@@ -614,3 +614,32 @@ test("the readback cache is used only for the same content stamp and only with a
   assert.equal(readbackCacheHit({ ...good, hash: "" }, stamp), false);
   assert.equal(readbackCacheHit(undefined, stamp), false);
 });
+
+test('journal mixed with unreadable entries still blocks only an unfinished switched deploy', () => {
+  const pending = { phase: 'pending', ts: 'fixture', previous_deployment_id: 'old', page_fingerprint: FP };
+  assert.equal(journalVerdict([{ phase: 'unreadable' }, pending], 'new').state, 'interrupted-after-switch');
+  assert.equal(journalVerdict([{ phase: 'unreadable' }, pending], 'new').blocking, true);
+  assert.equal(journalVerdict([{ phase: 'unreadable' }, { phase: 'failed', error: 'offline' }], 'new').state, 'last-attempt-failed');
+});
+
+test('asset drift ignores unreferenced local files but reports live-only and changed assets', () => {
+  const html = '<script src="/assets/live.js?v=0123456789"></script><script src="/assets/changed.js?v=aaaaaaaaaa"></script>';
+  assert.deepEqual(assetDrift({ localOnly: '1111111111', 'changed.js': 'bbbbbbbbbb' }, html), {
+    changed: ['changed.js'], onlyLive: ['live.js'], notYetLive: [],
+  });
+});
+
+test('readback retry classification is conservative for malformed and server-declared failures', () => {
+  assert.equal(shouldRetryReadback({ name: 'AbortError' }), true);
+  assert.equal(shouldRetryReadback({ name: 'Error', message: 'socket hang up' }), true);
+  for (const error of [
+    { name: 'Error', message: 'invalid JSON' },
+    { name: 'HttpError', message: '503' },
+    { name: 'Error', message: 'permission denied' },
+    { name: 'HttpError', message: 'request aborted by server' },
+    { name: 'Error', message: 'permission check aborted' },
+    { name: 'Error', message: 'invalid JSON: aborted payload' },
+  ]) {
+    assert.equal(shouldRetryReadback(error), false, JSON.stringify(error));
+  }
+});

@@ -407,21 +407,23 @@ def check_icon(path: pathlib.Path) -> tuple[bool, str]:
 
 
 def check(path: pathlib.Path) -> tuple[bool, str]:
-    """卷内那条目在 Finder 里的样子：图标 + 显示名，两条都要成立。
+    """核验卷内条目的图标与 FinderInfo 隐藏后缀位。
 
-    为什么两条合在同一个 check 里：发版链与 R2 各只调用它一次（挂载真 DMG 读回），
-    分成两个入口就等于给"漏掉一条"留了位置 —— 而漏掉任何一条，界面上都只是"变回原样"，
-    没有任何地方会报错。
+    FinderInfo 的 0x0010 位是随 DMG 分发、可跨机读回的交付元数据，因此它是隐藏后缀
+    的硬判据。Finder 的实际显示名还会受本机“显示所有扩展名”等全局偏好影响：该偏好
+    使显示名继续带 `.command` 时，不能倒推发版链漏做了隐藏位写入。
     """
     icon_ok, icon_note = check_icon(path)
     if not icon_ok:
         return False, icon_note
-    # 发版链的卷内条目始终必须隐藏 `.command`：对外文案开关不能削弱真实验收。
-    if not extension_hidden(path):
-        return False, ("%s；但 `.command` 还露在显示名里（卷里显示为「%s」）—— "
-                       "隐藏后缀那一步没跑，或被后来的整块覆盖踩掉了"
-                       % (icon_note, displayed_name(path) or path.name))
-    return True, "%s；后缀已隐藏，卷里显示为「%s」" % (icon_note, displayed_name(path))
+    if not finder_info_extension_hidden(path):
+        return False, ("%s；但 FinderInfo 的 `.command` 隐藏位未写入"
+                       % icon_note)
+    shown = displayed_name(path) or path.name
+    if extension_hidden(path):
+        return True, "%s；后缀已隐藏，卷里显示为「%s」" % (icon_note, shown)
+    return True, ("%s；FinderInfo 的 `.command` 隐藏位已写入，但当前系统显示名仍为「%s」"
+                  % (icon_note, shown))
 
 
 def _blank_icon(size: int):
@@ -469,15 +471,13 @@ def self_test() -> int:
         ok, note = check(target)
         if not ok:
             bad.append("S2 刚做完外观的条目被判红：%s" % note)
-        elif displayed_name(target) != "一键安装":
-            bad.append("S2 判绿了，可显示名不是「一键安装」而是「%s」" % displayed_name(target))
-        # 给"切名字"那份实现上一道真行为锁：它算出来的名字必须等于**系统实际会显示的**那个。
-        # 没有这一条，把它改成原样返回，对外安装说明里那句「双击 X」就悄悄和卷里对不上了
-        # （说明与元数据两处各自表述，而界面上不会有任何地方报错）。
-        if volume_displayed_name(target.name) != displayed_name(target):
-            bad.append("S2 volume_displayed_name(%r)=%r，可系统实际显示的是 %r"
-                       % (target.name, volume_displayed_name(target.name),
-                          displayed_name(target)))
+        elif not finder_info_extension_hidden(target):
+            bad.append("S2 判绿了，但 FinderInfo 没有写入隐藏后缀位")
+        # Finder 的显示名可被当前机器“显示所有扩展名”全局偏好覆盖；它只能作为
+        # 用户外观观测，不能否定已读回的卷内 FinderInfo 位。
+        shown = displayed_name(target)
+        if shown not in ("一键安装", target.name):
+            bad.append("S2 判绿了，可显示名既不是「一键安装」也不是原文件名，而是「%s」" % shown)
 
         # S3 贴的是**另一枚图**（实心白方块）、后缀已隐藏：必须判红。
         #    这一条是给判据本身做分辨力测试 —— 只看「有没有自定义图标」的写法在这里
@@ -508,15 +508,15 @@ def self_test() -> int:
         if ok:
             bad.append("S5 不存在的文件被判通过")
 
-        # S6 **只贴图标、忘了隐藏后缀**（= 用户 2026-10-12 报的那个样子）：必须判红，
-        #    而且理由要点名「后缀」，否则下一轮读日志的人不知道该去补哪一步。
+        # S6 **只贴图标、忘了隐藏后缀**：必须判红，而且理由要点名 FinderInfo，
+        # 否则下一轮读日志的人不知道该去补哪一层元数据。
         only_icon = fresh("S6")
         apply_icon(only_icon)
         ok, note = check(only_icon)
         if ok:
-            bad.append("S6 只贴图标、后缀仍露着却判通过：%s" % note)
-        if "后缀" not in note:
-            bad.append("S6 判红了，但理由没点名是后缀的问题：%s" % note)
+            bad.append("S6 只贴图标、FinderInfo 隐藏位仍缺失却判通过：%s" % note)
+        if "FinderInfo" not in note:
+            bad.append("S6 判红了，但理由没点名是 FinderInfo 的问题：%s" % note)
 
         # S7 两位共存：隐藏后缀**不许**把自定义图标位（0x0400）一起写没
         with_icon = finder_flags(only_icon)

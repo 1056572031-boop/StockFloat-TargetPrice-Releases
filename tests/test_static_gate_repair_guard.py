@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import io
 import sys
 import unittest
 from pathlib import Path
@@ -23,6 +24,23 @@ from tests._base import SFCase  # noqa: E402
 
 def _cp(code: int, out: str = "", err: str = ""):
     return SimpleNamespace(returncode=code, stdout=out, stderr=err)
+
+
+class HolidayCalendarReminder(SFCase):
+    def test_reminder_warns_without_changing_gate_exit_code(self):
+        with mock.patch("sf_calendar.holiday_table_reminder",
+                        return_value="请补 2028 年的 A 股休市表"), \
+                mock.patch.object(SG, "collect", return_value=({}, {}, "")), \
+                mock.patch.object(SG, "load_baseline", return_value={"counts": {}, "total": 0}), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+            self.assertEqual(SG.main([]), 0)
+        self.assertIn("WARNING: 请补 2028 年的 A 股休市表", output.getvalue())
+
+    def test_reminder_failure_is_non_blocking(self):
+        with mock.patch("sf_calendar.holiday_table_reminder", side_effect=OSError("clock")), \
+                mock.patch.object(SG, "collect", return_value=({}, {}, "")), \
+                mock.patch.object(SG, "load_baseline", return_value={"counts": {}, "total": 0}):
+            self.assertEqual(SG.main([]), 0)
 
 
 class RepairGuardTest(SFCase):

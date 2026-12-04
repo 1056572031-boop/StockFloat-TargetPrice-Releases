@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """「目标价」功能：交易日历。
 
-- 2026 年：直接复用内置 TRADING_HOLIDAYS（sf_constants），**不发网络请求**。
-- >2026：优先内存缓存 → 磁盘缓存；缓存缺失时**降级为"仅按周末判断"**，
-  并在后台线程异步拉取深交所官方月表补齐（下次调用即生效）。
+- 2026 年：直接复用内置休市表，不发网络请求。
+- 2027 年：在线月表已确认时以交易所数据为准，未到时使用内置国务院安排并后台预取。
+- 其他年份：优先内存缓存 → 磁盘缓存；缓存缺失时仅按周末降级。
 - **调用线程（含 UI 线程）永不发起网络请求**（R32 修复：原实现在
   is_holiday 里同步 http_get，弱网/超时会让界面卡住最长约 16 秒）。
 
@@ -19,7 +19,7 @@ import threading
 import time
 from datetime import timedelta
 
-from sf_constants import APP_SUPPORT_DIR, TRADING_HOLIDAYS
+from sf_constants import APP_SUPPORT_DIR, BUILTIN_HOLIDAY_YEARS, TRADING_HOLIDAYS
 from sf_config import _atomic_write_json
 from sf_logging import log_line, log_line_throttled, log_swallow
 from sf_network import http_get
@@ -223,38 +223,61 @@ def prefetch_months_async(yms):
         _warm_async(ym)
 
 
-def is_holiday(d):
-    """d: date。返回是否休市日。
+def _builtin_holiday(d):
+    return d.strftime("%Y-%m-%d") in TRADING_HOLIDAYS
 
-    2026：查内置 TRADING_HOLIDAYS（不发请求）。
-    >2026：只读缓存；缓存缺失时降级为 False（按周末判断）并后台补齐。
-    <2026：历史月份不发请求，直接按周末判断。
-    """
-    s = d.strftime("%Y-%m-%d")
+
+def _warn_workday_disagreement(d, online_holiday, builtin_holiday):
+    if d.weekday() < 5 and online_holiday != builtin_holiday:
+        log_line("calendar %s 与内置休市表不一致：在线=%s，内置=%s"
+                 % (d.isoformat(), online_holiday, builtin_holiday), "WARNING")
+
+
+def is_holiday(d):
+    """d: date。返回是否休市日，调用线程不做网络 I/O。"""
     if d.year == 2026:
-        return s in TRADING_HOLIDAYS
-    if d.year < 2026:
-        # 历史月份不发请求：过去的日期不会再有目标价到期，按"非休市"交给
-        # 周末规则兜底即可，没必要为它付一次网络往返。
+        return _builtin_holiday(d)
+    if d.year in BUILTIN_HOLIDAY_YEARS:
+        ym = d.strftime("%Y-%m")
+        _peek_month(ym)
+        with _LOCK:
+            official = ym in _fetched_months
+            hol = set(_month_cache.get(ym, ()))
+        builtin = _builtin_holiday(d)
+        if official:
+            online = d.strftime("%Y-%m-%d") in hol
+            _warn_workday_disagreement(d, online, builtin)
+            return online
+        _warm_async(ym)
+        return builtin
+    if d.year < min(BUILTIN_HOLIDAY_YEARS):
         return False
     ym = d.strftime("%Y-%m")
     hol = _peek_month(ym)
     if hol:
-        return s in hol
-    _warm_async(ym)  # 缓存缺失：降级判断 + 后台补齐，绝不阻塞调用线程
+        return d.strftime("%Y-%m-%d") in hol
+    _warm_async(ym)
     return False
 
 
-def is_trading_day_confirmed(d):
-    """返回 True / False / None：交易日已确认 / 已确认休市 / 日历尚未就绪。
+def holiday_table_reminder(today, lead_days=45):
+    """Return a non-blocking reminder when the next holiday table is due."""
+    if not isinstance(lead_days, int) or lead_days < 1:
+        raise ValueError("lead_days must be a positive integer")
+    latest = max(BUILTIN_HOLIDAY_YEARS)
+    days_left = (today.replace(year=latest, month=12, day=31) - today).days
+    if 0 <= days_left < lead_days:
+        return "请补 %d 年的 A 股休市表" % (latest + 1)
+    return None
 
-    对未来年份，不能把“缓存未到”直接当成“正常交易日”。目标价若在法定假日被
-    暂判为生效日，15:00:30 定时清空会让提醒永久丢失；None 让调用方延后清空，
-    待官方日历准备好再做最终判断。
-    """
+
+def is_trading_day_confirmed(d):
+    """返回 True / False / None：交易日已确认 / 已确认休市 / 日历尚未就绪。"""
     if d.weekday() >= 5:
         return False
-    if d.year <= 2026:
+    if d.year in BUILTIN_HOLIDAY_YEARS:
+        return not is_holiday(d)
+    if d.year < min(BUILTIN_HOLIDAY_YEARS):
         return not is_holiday(d)
     ym = d.strftime("%Y-%m")
     with _LOCK:

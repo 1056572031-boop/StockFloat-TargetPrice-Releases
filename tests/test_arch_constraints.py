@@ -220,9 +220,11 @@ class TestArchitectureContractRegistration(SFCase):
         )
 
     def test_glass_stability_observes_the_full_window(self):
-        """稳态判据必须跑完整观察窗口，避免漏掉先稳后抖的间歇性纠正。"""
+        """稳态判据必须完整观察六拍，避免漏掉晚到的异步补正。"""
         source = (ROOT / "tests" / "_glass_child.py").read_text(encoding="utf-8")
-        self.assertIn("for _ in range(5):", source)
+        self.assertIn("steady_observations = 6", source)
+        self.assertIn("for _ in range(steady_observations):", source)
+        self.assertIn('_marker("steady_state_observations", steady_observations)', source)
         self.assertNotIn("if stable_passes >= 3:\n                break", source)
 
     def test_diagnostic_ports_are_real_public_definitions(self):
@@ -661,6 +663,73 @@ class TestReleaseChainCallsTheGate(SFCase):
         self.assertGreater(occurrences[-1], create,
                            "最终 DMG 生成后必须再以 --prepared-dmg 验收")
         self.assertLess(occurrences[-1], source.find("# ---- 5) 候选 OTA 资产", create))
+
+    def test_dmg_finderinfo_is_written_inside_writable_image_before_udzo(self):
+        """FinderInfo 必须在可写卷内写入，不能只写在源目录后直接压成 UDZO。"""
+        source = self._text("build_release.sh")
+        writable = source.find('hdiutil create -ov -volname "Skyrocket_v${VERSION}"')
+        convert = source.find("hdiutil convert")
+        attach = source.find("hdiutil attach", writable)
+        apply_icon = source.find("tools/apply_installer_icon.py", attach)
+        detach = source.find('detach_dmg_or_fail "$DMG_RW_MNT"', apply_icon)
+        self.assertGreater(writable, 0, "发布链缺少可写 HFS+ 中间镜像")
+        self.assertGreater(attach, writable, "可写镜像必须先挂载")
+        self.assertGreater(apply_icon, attach, "FinderInfo 必须在挂载后的卷内写入")
+        self.assertGreater(detach, apply_icon, "写入后必须先卸载，避免压缩打开的卷")
+        self.assertGreater(convert, detach, "最终只读 DMG 必须由写入后的中间镜像转换")
+        self.assertIn('-format UDRW', source[writable:writable + 500])
+        self.assertIn('-format UDZO', source[convert:convert + 180])
+        writable_block = source[attach:convert]
+        final_block = source[source.find('DMG_MNT="$PROJ/build/dmg_mount_$STAMP"'):source.find(
+            'tools/verify_install_paths.py --prepared-dmg "$DMG_OUT"')]
+        self.assertNotIn('hdiutil detach -force "$DMG_RW_MNT" >/dev/null 2>&1 || true',
+                         writable_block)
+        self.assertNotIn('hdiutil detach -force "$DMG_MNT" >/dev/null 2>&1 || true',
+                         final_block)
+
+    def test_dmg_detach_retries_before_refusing_with_the_mountpoint(self):
+        """可写或只读卷首次卸载失败时必须重试，二次失败才保留现场并阻断。"""
+        source = self._text("build_release.sh")
+        helper = source.find("detach_dmg_or_fail()")
+        retry = source.find('while [ "$attempt" -lt 2 ]', helper)
+        detach = source.find('hdiutil detach -force "$mountpoint"', helper)
+        mount_notice = source.find('挂载点保留在 ${mountpoint}', helper)
+        writable = source.find('detach_dmg_or_fail "$DMG_RW_MNT"', helper)
+        final = source.find('detach_dmg_or_fail "$DMG_MNT"', helper)
+        self.assertGreater(helper, 0, "DMG 卸载必须集中处理重试与残留现场")
+        self.assertGreater(retry, helper)
+        self.assertGreater(detach, retry)
+        self.assertGreater(mount_notice, detach)
+        self.assertGreater(writable, helper)
+        self.assertGreater(final, helper)
+
+    def test_normal_dmg_retry_preserves_existing_output_before_convert(self):
+        """同版本重试必须先移走旧 DMG，不能让 hdiutil convert 因目标存在而拒绝。"""
+        source = self._text("build_release.sh")
+        output = source.find('DMG_OUT="$PROJ/build/${DMG_NAME}-V${VERSION}.dmg"')
+        retry = source.find('mv "$DMG_OUT" "$PREV/dmg_out_${STAMP}.dmg"', output)
+        convert = source.find('hdiutil convert "$DMG_RW"', output)
+        self.assertGreater(output, 0)
+        self.assertGreater(retry, output,
+                           "正常 DMG 路径必须在已有同名输出时保留可回退副本")
+        self.assertLess(retry, convert,
+                        "旧 DMG 必须在 hdiutil convert 创建同名输出之前移走")
+
+    def test_light_dmg_fixture_uses_same_writable_roundtrip_as_release_chain(self):
+        """轻量 DMG 夹具必须复现发布链的 FinderInfo 跨镜像行为。"""
+        source = (ROOT / "tools" / "verify_install_paths.py").read_text(encoding="utf-8")
+        writable = source.find('"/usr/bin/hdiutil", "create"')
+        convert = source.find('"/usr/bin/hdiutil", "convert"')
+        attach = source.find('"/usr/bin/hdiutil", "attach"', writable)
+        apply_icon = source.find("AIC.apply_icon", attach)
+        hide_extension = source.find("AIC.hide_extension", apply_icon)
+        detach = source.find('"/usr/bin/hdiutil", "detach"', hide_extension)
+        self.assertGreater(writable, 0)
+        self.assertGreater(attach, writable)
+        self.assertGreater(apply_icon, attach)
+        self.assertGreater(hide_extension, apply_icon)
+        self.assertGreater(detach, hide_extension)
+        self.assertGreater(convert, detach)
 
     def test_diag_coverage_gate_gets_the_real_release_baseline(self):
         """3.9 诊断覆盖关必须拿到真实发布基线，不许按版本号推断区间（v1.4.101 之后补）。

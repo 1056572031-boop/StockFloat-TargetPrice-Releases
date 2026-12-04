@@ -69,6 +69,26 @@ class PostReleaseRecordTests(SFCase):
     def run_record(self, label=None):
         return evidence.post_release_record(self.root, self.candidate, self.log, self.installed, label)
 
+    def test_post_release_record_can_bind_explicit_followup_facts_without_rewriting_original_log(self):
+        followup = self.root / "followup.log"
+        followup.write_text("\n".join(("最终启动复验：" + str(self.installed),
+                                         "结论: 冒烟通过", "发布动作完成 v" + APP_VERSION)))
+        original = self.log.read_text()
+        path = evidence.post_release_record(self.root, self.candidate, self.log, self.installed,
+                                             followup_log=followup)
+        record = evidence.load(path)
+        self.assertEqual(record["stage"], "post_release")
+        self.assertEqual(record["historical_publish_log"]["sha256"], evidence.sha256_file(self.log))
+        self.assertEqual(record["followup_log"]["sha256"], evidence.sha256_file(followup))
+        self.assertEqual(self.log.read_text(), original)
+
+    def test_post_release_record_rejects_incomplete_followup_facts(self):
+        followup = self.root / "followup.log"
+        followup.write_text("结论: 冒烟通过\n")
+        with self.assertRaises(ValueError):
+            evidence.post_release_record(self.root, self.candidate, self.log, self.installed,
+                                         followup_log=followup)
+
     def test_positive_binds_install_log_online_bytes_and_never_completes(self):
         before = self.candidate.read_bytes()
         path = self.run_record()
@@ -194,6 +214,14 @@ class PostReleaseRecordTests(SFCase):
                     self.run_record()
                 path.write_bytes(before)
 
+    def test_missing_followup_log_rejects_original_log_without_final_markers(self):
+        original = self.log.read_text()
+        self.log.write_text("\n".join(("已安装: " + str(self.installed), "版本: " + APP_VERSION,
+                                         "published_archive=Skyrocket-" + APP_VERSION + "-macos.zip")))
+        with self.assertRaisesRegex(ValueError, "发布日志"):
+            self.run_record()
+        self.log.write_text(original)
+
     def test_failed_signature_missing_log_and_different_manifest_fail_closed(self):
         with mock.patch.object(evidence.subprocess, "run",
                                return_value=SimpleNamespace(returncode=1, stderr="invalid")):
@@ -228,7 +256,7 @@ class PostReleaseRecordTests(SFCase):
                     def visit_If(self, node):
                         if (condition == "log_markers" and isinstance(node.test, ast.Call)
                                 and isinstance(node.test.func, ast.Name) and node.test.func.id == "any"
-                                and any(isinstance(n, ast.Name) and n.id == "markers"
+                                and any(isinstance(n, ast.Name) and n.id in {"markers", "original_markers"}
                                         for n in ast.walk(node.test))):
                             node.test = ast.Constant(False)
                         if condition == "online_bytes" and isinstance(node.test, ast.BoolOp):

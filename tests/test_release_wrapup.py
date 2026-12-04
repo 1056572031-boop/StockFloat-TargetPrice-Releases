@@ -943,7 +943,8 @@ class CommitCase(WrapupCase):
 
     def commit(self, paths=("base.txt",), **overrides):
         args = dict(repo=self.repo, paths=list(paths), message_file=self.msg, author=None,
-                    expected_head=None, apply=True, timeout=60, log=self.log)
+                    expected_head=None, apply=True, timeout=60, log=self.log,
+                    archive_version=None)
         args.update(overrides)
         return w.commit(**args)
 
@@ -952,6 +953,211 @@ class CommitCase(WrapupCase):
 
     def ident(self):
         return self.git(self.repo, "log", "-1", "--format=%an%x00%ae%x00%cn%x00%ce").stdout.strip().split("\0")
+
+
+class ArchiveCommitScopeCase(WrapupCase):
+    def setUp(self):
+        super().setUp()
+        self.repo = self.root / "repo"
+        self.init_repo(self.repo)
+        self.version = "1.4.121"
+        self.label = None
+        self.folder = self.repo / w.ARCHIVE_DIR / ("v" + self.version)
+        self.folder.mkdir(parents=True)
+        self.files = [
+            "quality-v1.4.121.json",
+            "quality-v1.4.121.manifest.json",
+            "quality-v1.4.121-complete.json",
+            "quality-v1.4.121-complete.manifest.json",
+            "post_release.json",
+            "publish.log",
+            "online-manifest.json",
+        ]
+        self.write_index()
+
+    def write_index(self):
+        entries = []
+        folder_name = "v" + self.version if self.label is None else "v%s-%s" % (self.version, self.label)
+        for name in self.files:
+            path = self.folder / name
+            if name == "post_release.json":
+                path.write_text(json.dumps({"archive_label": self.label}), encoding="utf-8")
+            else:
+                path.write_text(name + "\\n", encoding="utf-8")
+            entries.append({"to": "%s/%s/%s" % (w.ARCHIVE_DIR, folder_name, name),
+                            "sha256": w.sha256_file(path)})
+        self.index = self.repo / w.ARCHIVE_DIR / w.INDEX_NAME
+        self.index.write_text(w.dump_index({"files": entries}), encoding="utf-8")
+
+    def use_label(self, label):
+        self.label = label
+        self.folder = self.repo / w.ARCHIVE_DIR / ("v%s-%s" % (self.version, label))
+        self.folder.mkdir(parents=True)
+        self.write_index()
+
+
+class TestArchiveCommitScope(ArchiveCommitScopeCase):
+    def test_strict_scope_requires_index_and_every_indexed_evidence_file(self):
+        expected = [w.ARCHIVE_DIR + "/" + w.INDEX_NAME] + [
+            "%s/v%s/%s" % (w.ARCHIVE_DIR, self.version, name) for name in self.files
+        ]
+        self.assertEqual(w.archive_commit_paths(self.repo, self.version), expected)
+
+    def test_strict_scope_rejects_an_incomplete_commit_path_list(self):
+        paths = w.archive_commit_paths(self.repo, self.version)
+        with self.assertRaisesRegex(w.WrapupError, "archive commit must include"):
+            w.validate_archive_commit_scope(self.repo, self.version, paths[:-1])
+
+    def test_strict_scope_rejects_missing_indexed_evidence(self):
+        (self.folder / "post_release.json").unlink()
+        with self.assertRaisesRegex(w.WrapupError, "unsafe archived evidence path"):
+            w.archive_commit_paths(self.repo, self.version)
+
+    def test_strict_scope_rejects_a_symlinked_archive_path_outside_repo(self):
+        outside = self.root / "outside.json"
+        outside.write_text("outside\n", encoding="utf-8")
+        link = self.folder / "escape.json"
+        link.symlink_to(outside)
+        self.index.write_text(w.dump_index({"files": [{
+            "to": "%s/v%s/escape.json" % (w.ARCHIVE_DIR, self.version),
+            "sha256": w.sha256_file(outside),
+        }]}), encoding="utf-8")
+        with self.assertRaisesRegex(w.WrapupError, "symlink"):
+            w.archive_commit_paths(self.repo, self.version)
+
+    def test_strict_scope_refuses_invalid_label(self):
+        with self.assertRaisesRegex(w.WrapupError, "归档标签"):
+            w.archive_commit_paths(self.repo, self.version, label="bad/label")
+
+    def test_strict_scope_ignores_non_object_index_entries(self):
+        data = json.loads(self.index.read_text(encoding="utf-8"))
+        data["files"].insert(0, "not-an-entry")
+        self.index.write_text(w.dump_index(data), encoding="utf-8")
+        self.assertEqual(w.archive_commit_paths(self.repo, self.version)[0],
+                         w.ARCHIVE_DIR + "/" + w.INDEX_NAME)
+
+    def test_strict_scope_refuses_evidence_removed_after_index_validation(self):
+        real_archive_path = w.archive_path
+        calls = {}
+        missing = self.folder / "disappeared.json"
+
+        def race(repo, relative):
+            calls[relative] = calls.get(relative, 0) + 1
+            if relative.endswith("online-manifest.json") and calls[relative] == 2:
+                return missing
+            return real_archive_path(repo, relative)
+
+        with mock.patch.object(w, "archive_path", side_effect=race):
+            with self.assertRaisesRegex(w.WrapupError, "missing archived evidence"):
+                w.archive_commit_paths(self.repo, self.version)
+
+    def test_archive_path_rejects_a_resolved_path_outside_repo(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        external_file = outside / "evidence.json"
+        external_file.write_text("external\n", encoding="utf-8")
+        with mock.patch.object(w.Path, "resolve", side_effect=[external_file, self.repo]):
+            with self.assertRaisesRegex(w.WrapupError, "unsafe archived evidence path"):
+                w.archive_path(self.repo, "%s/v%s/post_release.json" % (w.ARCHIVE_DIR, self.version))
+
+    def test_strict_scope_rejects_mismatched_labeled_receipt(self):
+        self.use_label("stable")
+        receipt = self.folder / "post_release.json"
+        receipt.write_text(json.dumps({"archive_label": "beta"}), encoding="utf-8")
+        data = json.loads(self.index.read_text(encoding="utf-8"))
+        for entry in data["files"]:
+            if entry["to"].endswith("post_release.json"):
+                entry["sha256"] = w.sha256_file(receipt)
+        self.index.write_text(w.dump_index(data), encoding="utf-8")
+        with self.assertRaisesRegex(w.WrapupError, "archive label"):
+            w.archive_commit_paths(self.repo, self.version, label="stable")
+
+    def test_strict_scope_rejects_missing_required_archive_file(self):
+        data = json.loads(self.index.read_text(encoding="utf-8"))
+        data["files"] = [entry for entry in data["files"]
+                         if not entry["to"].endswith("online-manifest.json")]
+        self.index.write_text(w.dump_index(data), encoding="utf-8")
+        with self.assertRaisesRegex(w.WrapupError, "missing required archive evidence"):
+            w.archive_commit_paths(self.repo, self.version)
+
+    def test_strict_scope_uses_the_requested_labeled_folder(self):
+        self.use_label("stable")
+        expected = [w.ARCHIVE_DIR + "/" + w.INDEX_NAME] + [
+            "%s/v%s-stable/%s" % (w.ARCHIVE_DIR, self.version, name) for name in self.files
+        ]
+        self.assertEqual(w.archive_commit_paths(self.repo, self.version, label="stable"), expected)
+
+    def test_strict_scope_rejects_a_symlinked_archive_directory_inside_repo(self):
+        alternate = self.repo / "alternate"
+        alternate.mkdir()
+        for name in self.files:
+            (alternate / name).write_text(name + "\n", encoding="utf-8")
+        for path in self.folder.iterdir():
+            path.unlink()
+        self.folder.rmdir()
+        self.folder.symlink_to(alternate, target_is_directory=True)
+        with self.assertRaisesRegex(w.WrapupError, "symlink"):
+            w.archive_commit_paths(self.repo, self.version)
+
+        (self.folder / "post_release.json").unlink()
+        with self.assertRaisesRegex(w.WrapupError, "symlink"):
+            w.archive_commit_paths(self.repo, self.version)
+
+    def test_strict_scope_rejects_empty_version_and_hash_mismatch(self):
+        self.index.write_text(w.dump_index({"files": []}), encoding="utf-8")
+        with self.assertRaisesRegex(w.WrapupError, "no entries"):
+            w.archive_commit_paths(self.repo, self.version)
+        self.write_index()
+        data = json.loads(self.index.read_text(encoding="utf-8"))
+        data["files"][0]["sha256"] = "wrong"
+        self.index.write_text(w.dump_index(data), encoding="utf-8")
+        with self.assertRaisesRegex(w.WrapupError, "hash mismatch"):
+            w.archive_commit_paths(self.repo, self.version)
+
+    def test_strict_scope_rejects_a_symlinked_archive_path_inside_repo(self):
+        target = self.repo / "target.json"
+        target.write_text("target\n", encoding="utf-8")
+        link = self.folder / "inside-link.json"
+        link.symlink_to(target)
+        self.index.write_text(w.dump_index({"files": [{
+            "to": "%s/v%s/inside-link.json" % (w.ARCHIVE_DIR, self.version),
+            "sha256": w.sha256_file(target),
+        }]}), encoding="utf-8")
+        with self.assertRaisesRegex(w.WrapupError, "symlink"):
+            w.archive_commit_paths(self.repo, self.version)
+
+        outside = self.root / "outside.json"
+        outside.write_text("outside\n", encoding="utf-8")
+        link = self.folder / "escape.json"
+        link.symlink_to(outside)
+        self.index.write_text(w.dump_index({"files": [{
+            "to": "%s/v%s/escape.json" % (w.ARCHIVE_DIR, self.version),
+            "sha256": w.sha256_file(outside),
+        }]}), encoding="utf-8")
+        with self.assertRaisesRegex(w.WrapupError, "symlink"):
+            w.archive_commit_paths(self.repo, self.version)
+
+        for path in self.folder.iterdir():
+            path.unlink()
+        self.folder.rmdir()
+        self.folder.mkdir()
+        self.write_index()
+        other = self.repo / w.ARCHIVE_DIR / "v9.9.9" / "other.json"
+        other.parent.mkdir(parents=True)
+        other.write_text("other\n", encoding="utf-8")
+        data = json.loads(self.index.read_text(encoding="utf-8"))
+        data["files"].append({"to": "outputs/release-candidates/v9.9.9/other.json",
+                              "sha256": w.sha256_file(other)})
+        self.index.write_text(w.dump_index(data), encoding="utf-8")
+        self.assertEqual(w.archive_commit_paths(self.repo, self.version), [
+            w.ARCHIVE_DIR + "/" + w.INDEX_NAME,
+            *["%s/v%s/%s" % (w.ARCHIVE_DIR, self.version, name) for name in self.files],
+        ])
+        self.index.write_text(w.dump_index({"files": [{
+            "to": "outputs/release-candidates/v9.9.9/../v1.4.121/evil.json", "sha256": "0" * 64,
+        }]}), encoding="utf-8")
+        with self.assertRaisesRegex(w.WrapupError, "unsafe archived evidence path"):
+            w.archive_commit_paths(self.repo, self.version)
 
 
 class TestCommit(CommitCase):
@@ -1059,6 +1265,27 @@ class TestCommitRefusals(CommitCase):
         self.assert_refused("commit_preflight refused, nothing committed: .*unstaged_tracked_changes")
         self.assertEqual((self.repo / "other.txt").read_text(encoding="utf-8"), "edited but not in scope\n")
         self.assertEqual((self.repo / "base.txt").read_text(encoding="utf-8"), "changed\n")
+
+    def test_archive_version_refuses_a_partial_archive_scope_before_staging(self):
+        version = "1.4.121"
+        folder = self.repo / w.ARCHIVE_DIR / ("v" + version)
+        folder.mkdir(parents=True)
+        index = folder.parent / w.INDEX_NAME
+        evidence_a = folder / "post_release.json"
+        evidence_b = folder / "publish.log"
+        evidence_a.write_text("a\n", encoding="utf-8")
+        evidence_b.write_text("b\n", encoding="utf-8")
+        index.write_text(w.dump_index({"files": [
+            {"to": "%s/v%s/post_release.json" % (w.ARCHIVE_DIR, version),
+             "sha256": w.sha256_file(evidence_a)},
+            {"to": "%s/v%s/publish.log" % (w.ARCHIVE_DIR, version),
+             "sha256": w.sha256_file(evidence_b)},
+        ]}), encoding="utf-8")
+        with self.assertRaisesRegex(w.WrapupError, "missing required archive evidence"):
+            self.commit(paths=[w.ARCHIVE_DIR + "/archive-index.json",
+                               w.ARCHIVE_DIR + "/v%s/post_release.json" % version],
+                        archive_version=version)
+        self.assertEqual(self.staged(), [])
 
     def test_quality_short_circuit_environment_is_refused_by_the_preflight(self):
         self.change()
@@ -1185,6 +1412,41 @@ class TestCommitCommandLine(CommitCase):
         self.assertEqual(w.main(self.argv("--apply", "--author", "Cli User <cli@example.invalid>",
                                           "--expected-head", before, "--timeout", "60")), 0)
         self.assertEqual(self.ident(), ["Cli User", "cli@example.invalid"] * 2)
+
+    def test_cli_archive_version_rejects_partial_scope(self):
+        version = "1.4.121"
+        folder = self.repo / w.ARCHIVE_DIR / ("v" + version)
+        folder.mkdir(parents=True)
+        index = folder.parent / w.INDEX_NAME
+        evidence = folder / "post_release.json"
+        evidence.write_text("evidence\n", encoding="utf-8")
+        index.write_text(w.dump_index({"files": [{
+            "to": "%s/v%s/post_release.json" % (w.ARCHIVE_DIR, version),
+            "sha256": w.sha256_file(evidence),
+        }]}), encoding="utf-8")
+        msg = self.root / "msg-archive.txt"
+        msg.write_text("chore: archive evidence\n", encoding="utf-8")
+        self.change(w.ARCHIVE_DIR + "/archive-index.json", index.read_text(encoding="utf-8"))
+        with contextlib.redirect_stderr(self.err):
+            self.assertEqual(w.main(["commit", "--repo", str(self.repo), "--path",
+                                    w.ARCHIVE_DIR + "/archive-index.json", "--message-file", str(msg),
+                                    "--archive-version", version, "--apply"]), 1)
+        self.assertIn("missing required archive evidence", self.err.getvalue())
+
+    def test_cli_passes_archive_label_to_strict_commit(self):
+        seen = {}
+
+        def capture(*args, **kwargs):
+            seen["archive_version"] = args[8]
+            seen["label"] = args[9]
+            return {}
+
+        archive_version = "1.4.121"
+        label = "stable"
+        with mock.patch.object(w, "commit", side_effect=capture):
+            result = w.main(self.argv("--archive-version", archive_version, "--label", label))
+        self.assertEqual(result, 0)
+        self.assertEqual(seen, {"archive_version": archive_version, "label": label})
 
     def test_refusals_exit_1_and_nothing_is_staged(self):
         self.assertEqual(w.main(self.argv("--apply")), 1)

@@ -27,6 +27,13 @@
 
 # "这个模块坏了用户会说什么" 的答案必须落到具体通路；纯函数/维护端模块才可申报 skip。
 
+# 本轮 FinderInfo 修复位于候选 DMG 的构建与验证工具；客户端运行时没有新增独立运行态。
+# 其余本轮产品模块改动分别按现有诊断通路申报，避免把已发布 v1.4.121 的登记拿来覆盖新候选。
+version 1.4.122
+skip sf_quote_loop 纯轮询调度与重试计算，无独立持久运行态；行情结果、失败计数和降级原因由 runtime.json 的 quote/minute 分组与 debug.log 输出。
+skip sf_target_tick_store SQLite 队列不由诊断导出直接打开；队列现场由 targets.json 的 tick_queue 输出，磁盘队列只读 stat 和降级计数沿既有通路保留。
+skip sf_window_state 纯值对象，不持有独立运行态；字段由宿主运行态快照经 runtime.json 输出。
+
 # 待发布的强制更新诊断由 sf_update_flow 的公开快照、sf_update_cache 的只读缓存快照和
 # sf_update_controller 的生命周期计数统一经 runtime.json.update 导出；不新增独立诊断文件。
 # 本版更新进度提示、目标价读取与目标价输入保护只在既有函数体内增加分支和提示文字，不新增常驻运行态；

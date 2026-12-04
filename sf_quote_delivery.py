@@ -156,6 +156,8 @@ class TargetTickBuffer:
 
     def add_ordered(self, code, quote):
         """Retain received ticks in order while the UI is waiting to poll."""
+        if getattr(quote, "_target_unprotected", False):
+            return ()
         try:
             price = float(quote["price"])
             if not math.isfinite(price) or price <= 0:
@@ -290,6 +292,8 @@ class TargetTickBuffer:
 
     def retain_unsaved(self, code, quote):
         """Retain a rejected tick temporarily until durable capacity is available."""
+        if getattr(quote, "_target_unprotected", False):
+            return
         from sf_target_tick_store import CapacityError
         with self._lock:
             record = getattr(quote, "_target_store_record", None)
@@ -364,6 +368,9 @@ class TargetTickBuffer:
                                              max_bytes=self._persistent_max_bytes) as store:
                             for _ in range(min(len(self._unsaved_ticks), 64)):
                                 code, quote = self._unsaved_ticks[0]
+                                if getattr(quote, "_target_unprotected", False):
+                                    self._unsaved_ticks.pop(0)
+                                    continue
                                 tick_id = store.save(code, quote)
                                 quote._target_store_record = (self._persistent_path, code, tick_id)
                                 self._persistent_objects[tick_id] = quote
@@ -440,6 +447,9 @@ class TargetTickBuffer:
                                          max_bytes=self._persistent_max_bytes) as store:
                         for _ in range(min(len(self._unsaved_ticks), 64)):
                             pending_code, pending_quote = self._unsaved_ticks[0]
+                            if getattr(pending_quote, "_target_unprotected", False):
+                                self._unsaved_ticks.pop(0)
+                                continue
                             try:
                                 tick_id = store.save(pending_code, pending_quote)
                             except CapacityError:

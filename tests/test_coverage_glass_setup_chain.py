@@ -154,6 +154,10 @@ class GlassSetupChainTest(SFCase):
                          "第一拍必须把层级抬到本仓唯一来源那一位")
         self.assertEqual(m.get("glass_level_follows"), "True",
                          "背景层要跟内容窗同级：不同级会在切 Space / 进全屏时被夹住")
+        self.assertEqual(m.get("steady_state_waited_for_window_server"), "True",
+                         "稳态观察必须让 WindowServer 回写，不能连续紧密调用后把异步补正误判为不稳定")
+        self.assertEqual(m.get("steady_state_observations"), "6",
+                         "必须留足一次异步补正后的三拍稳态观察窗口")
         self.assertEqual(m.get("steady_state_converged"), "True",
                          "v1.4.10 的省电结论：最多一次系统同步补正后，必须连续三拍不再完整置顶。"
                          "否则就是每 250ms 全量置顶（盘中多出来的那几次 WindowServer 往返）")

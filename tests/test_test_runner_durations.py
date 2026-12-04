@@ -299,7 +299,8 @@ class WiredIntoTheRunner(SFCase):
             unittest.TestSuite([unittest.FunctionTestCase(fn)]) for fn in functions])
         loader = mock.Mock()
         loader.discover.return_value = suite
-        env = {"SF_TEST_TIMEOUT": "0", "SF_RANDOM_ORDER": "0", "SF_RERUN_FAILED": "0"}
+        # 清掉继承自外层车道的 SF_LANE_RESULT_OUT，否则嵌套 runner.main 会覆盖真车道结果。
+        env = {"SF_TEST_TIMEOUT": "0", "SF_RANDOM_ORDER": "0", "SF_RERUN_FAILED": "0", "SF_LANE_RESULT_OUT": ""}
         if durations_out is None:
             env["SF_TEST_DURATIONS_OUT"] = ""
         else:
@@ -363,7 +364,7 @@ class WiredIntoTheRunner(SFCase):
             loader = mock.Mock()
             loader.discover.return_value = suite
             env = {"SF_TEST_TIMEOUT": "0", "SF_RANDOM_ORDER": "0", "SF_RERUN_FAILED": "1",
-                   "SF_TEST_DURATIONS_OUT": str(target)}
+                   "SF_TEST_DURATIONS_OUT": str(target), "SF_LANE_RESULT_OUT": ""}
             out = io.StringIO()
             with mock.patch.dict(os.environ, env), \
                  mock.patch.object(sys, "path", list(sys.path)), \

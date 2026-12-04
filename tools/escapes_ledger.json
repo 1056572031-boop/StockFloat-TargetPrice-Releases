@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": "2026-11-30",
+  "updated": "2026-12-03",
   "notes": {
     "口径": "台账只登记【已进入已发布产物】的缺陷。发版前人工复核与关卡当场抓到、没上线的问题不在这里，它们留在 DELIVERY_CHECKLIST.md 的版本记录里 —— 有意不留分母，避免把两类数字混成一个比率。",
     "channel": "online_user=线上用户实机反馈 / second_machine=双机(外机)验收 / installed_field=装机现场复现 / shipped_unnoticed=已上线但用户看不见或没人报 / gate_liar=关卡与度量自己说假话",
@@ -4969,6 +4969,474 @@
       "evidence": "verified",
       "rootcause_origin": "now",
       "missed_shape": "time_sequence"
+    },
+    {
+      "id": "N37",
+      "symptom": "手动检查更新与下载失败时不弹提示",
+      "component": "未归类",
+      "channel": "second_machine",
+      "introduced_version": null,
+      "introduced_note": null,
+      "found_version": "1.4.120",
+      "fixed_version": "1.4.122",
+      "failed_lines": [
+        "verify"
+      ],
+      "why_missed": "更新端口测试用 Mock 当窗口，任何方法名都不报错；没有真窗口契约检查",
+      "defense_added": [
+        "tests/test_update_window_contract.py"
+      ],
+      "observed_at": "2026-11-26T12:16:29+08:00",
+      "observed_origin": "log",
+      "rootcause_at": "2026-12-01 12:26:26+08:00",
+      "locate_unknown_reason": null,
+      "source": "iMac debug.log 2026-11-26 12:16:29 poll apply error",
+      "evidence": "verified",
+      "found_by": "field_log",
+      "rootcause_origin": "now",
+      "missed_shape": "sample_class"
+    },
+    {
+      "id": "S57",
+      "symptom": "2027年法定休市日被当成交易日，行情和目标价提醒在假日失效",
+      "component": "交易日历",
+      "channel": "shipped_unnoticed",
+      "introduced_version": null,
+      "introduced_note": null,
+      "found_version": "1.4.121",
+      "fixed_version": "1.4.122",
+      "failed_lines": [
+        "verify"
+      ],
+      "why_missed": "内置表只覆盖2026，在线月表未发布时2027退化为交易日",
+      "defense_added": [
+        "TRADING_HOLIDAYS_2027、BUILTIN_HOLIDAY_YEARS、tests/test_calendar.py"
+      ],
+      "observed_at": null,
+      "observed_origin": "none",
+      "rootcause_at": "2026-12-03 13:03:37+08:00",
+      "locate_unknown_reason": "由维护者走查发现，不是用户报回；没有首次出现时刻，不计定位时长。",
+      "source": "第三批走查计划 F1；基线离线复现与国务院2027节假日通知",
+      "evidence": "verified",
+      "found_by": "maintainer_found",
+      "rootcause_origin": "now",
+      "missed_shape": "stale_rule"
+    },
+    {
+      "id": "S58",
+      "symptom": "无有效目标价的行情仍落入SQLite队列，盘中写盘过量",
+      "component": "目标价写盘",
+      "channel": "shipped_unnoticed",
+      "introduced_version": null,
+      "introduced_note": null,
+      "found_version": "1.4.121",
+      "fixed_version": "1.4.122",
+      "failed_lines": [
+        "verify"
+      ],
+      "why_missed": "既有用例直接预设保护标记，没有经真实无目标价入口测量save和数据库元数据",
+      "defense_added": [
+        "revision_has_targets、_q_put_locked保护标记、tests/test_no_target_write.py"
+      ],
+      "observed_at": null,
+      "observed_origin": "none",
+      "rootcause_at": "2026-12-03 13:03:38+08:00",
+      "locate_unknown_reason": "由维护者走查发现，不是用户报回；没有首次出现时刻，不计定位时长。",
+      "source": "第三批走查计划 F2；iMac资源报告与离线写盘测量",
+      "evidence": "verified",
+      "found_by": "maintainer_found",
+      "rootcause_origin": "now",
+      "missed_shape": "sample_class"
+    },
+    {
+      "id": "S59",
+      "symptom": "目标价行情库损坏后不隔离重建，新的目标价无法持久化",
+      "component": "目标价存储",
+      "channel": "shipped_unnoticed",
+      "introduced_version": null,
+      "introduced_note": null,
+      "found_version": "1.4.121",
+      "fixed_version": "1.4.122",
+      "failed_lines": [
+        "verify"
+      ],
+      "why_missed": "启动路径只退回内存队列，没有区分损坏数据库与锁定等可恢复错误",
+      "defense_added": [
+        "TargetTickStore.open_or_recover、quarantine_corrupt_database、tests/test_target_store_self_heal.py"
+      ],
+      "observed_at": null,
+      "observed_origin": "none",
+      "rootcause_at": "2026-12-03 13:03:39+08:00",
+      "locate_unknown_reason": "由维护者走查发现，不是用户报回；没有首次出现时刻，不计定位时长。",
+      "source": "第三批走查计划 F7；坏SQLite库离线复现",
+      "evidence": "verified",
+      "found_by": "maintainer_found",
+      "rootcause_origin": "now",
+      "missed_shape": "fault_injection"
+    },
+    {
+      "id": "S60",
+      "symptom": "配置备份覆盖写在中断或磁盘满时可能截断",
+      "component": "配置备份",
+      "channel": "shipped_unnoticed",
+      "introduced_version": null,
+      "introduced_note": null,
+      "found_version": "1.4.121",
+      "fixed_version": "1.4.122",
+      "failed_lines": [
+        "verify"
+      ],
+      "why_missed": "备份使用直接copy2覆盖，失败后旧备份已被破坏",
+      "defense_added": [
+        "sf_config._atomic_write_json备份、tests/test_v165_config.py、tests/test_round50_config.py"
+      ],
+      "observed_at": null,
+      "observed_origin": "none",
+      "rootcause_at": "2026-12-03 13:03:40+08:00",
+      "locate_unknown_reason": "由维护者走查发现，不是用户报回；没有首次出现时刻，不计定位时长。",
+      "source": "第三批走查计划 F8；拷贝中途磁盘满注入复现",
+      "evidence": "verified",
+      "found_by": "maintainer_found",
+      "rootcause_origin": "now",
+      "missed_shape": "fault_injection"
+    },
+    {
+      "id": "S61",
+      "symptom": "不同市场同六码股票被当成同一只，切换后目标价不判定",
+      "component": "目标价代码身份",
+      "channel": "shipped_unnoticed",
+      "introduced_version": null,
+      "introduced_note": null,
+      "found_version": "1.4.121",
+      "fixed_version": "1.4.122",
+      "failed_lines": [
+        "verify"
+      ],
+      "why_missed": "消费侧去掉市场前缀，行情侧保留市场前缀，身份口径分叉",
+      "defense_added": [
+        "保留市场前缀的代码比较、tests/test_target_commit_retry.py"
+      ],
+      "observed_at": null,
+      "observed_origin": "none",
+      "rootcause_at": "2026-12-03 13:03:41+08:00",
+      "locate_unknown_reason": "由维护者走查发现，不是用户报回；没有首次出现时刻，不计定位时长。",
+      "source": "第三批走查计划 F11；sz000001与sh000001切换复现",
+      "evidence": "verified",
+      "found_by": "maintainer_found",
+      "rootcause_origin": "now",
+      "missed_shape": "sample_class"
+    },
+    {
+      "id": "S62",
+      "symptom": "配置锁超时时收到的行情修订号为空，15秒后被清理导致越线漏提醒",
+      "component": "目标价锁竞争",
+      "channel": "shipped_unnoticed",
+      "introduced_version": null,
+      "introduced_note": null,
+      "found_version": "1.4.121",
+      "fixed_version": "1.4.122",
+      "failed_lines": [
+        "verify"
+      ],
+      "why_missed": "锁超时后直接以未知修订号落盘，过期清理无法区分可恢复读取",
+      "defense_added": [
+        "锁外alerts_revision补读、未知修订清理回归、tests/test_target_commit_retry.py"
+      ],
+      "observed_at": null,
+      "observed_origin": "none",
+      "rootcause_at": "2026-12-03 13:03:43+08:00",
+      "locate_unknown_reason": "由维护者走查发现，不是用户报回；没有首次出现时刻，不计定位时长。",
+      "source": "第三批走查计划 F12；iMac锁超时日志与离线持锁复现",
+      "evidence": "verified",
+      "found_by": "maintainer_found",
+      "rootcause_origin": "now",
+      "missed_shape": "time_sequence"
+    },
+    {
+      "id": "S63",
+      "symptom": "行情源返回旧价格或睡眠跨日唤醒时界面未标记数据不新鲜",
+      "component": "行情新鲜度",
+      "channel": "shipped_unnoticed",
+      "introduced_version": null,
+      "introduced_note": null,
+      "found_version": "1.4.121",
+      "fixed_version": "1.4.122",
+      "failed_lines": [
+        "verify"
+      ],
+      "why_missed": "屏幕已显示行情未在轮询时重新判定时效，旧价格保持正常外观",
+      "defense_added": [
+        "QuotePresentationController过期状态、tests/test_task7_quote_staleness.py"
+      ],
+      "observed_at": null,
+      "observed_origin": "none",
+      "rootcause_at": "2026-12-03 13:03:44+08:00",
+      "locate_unknown_reason": "由维护者走查发现，不是用户报回；没有首次出现时刻，不计定位时长。",
+      "source": "第三批走查计划 F13；超时复现与iMac拉取失败记录",
+      "evidence": "verified",
+      "found_by": "maintainer_found",
+      "rootcause_origin": "now",
+      "missed_shape": "time_sequence"
+    },
+    {
+      "id": "S64",
+      "symptom": "09:15至09:30空分时清空昨日曲线并快速请求双源",
+      "component": "分时竞价",
+      "channel": "shipped_unnoticed",
+      "introduced_version": null,
+      "introduced_note": null,
+      "found_version": "1.4.121",
+      "fixed_version": "1.4.122",
+      "failed_lines": [
+        "verify"
+      ],
+      "why_missed": "竞价时段被当作普通盘中，空分时结果既算失败又清空历史曲线",
+      "defense_added": [
+        "minute_auction_waiting、竞价空结果保留曲线、tests/test_task7_quote_staleness.py"
+      ],
+      "observed_at": null,
+      "observed_origin": "none",
+      "rootcause_at": "2026-12-03 13:03:45+08:00",
+      "locate_unknown_reason": "由维护者走查发现，不是用户报回；没有首次出现时刻，不计定位时长。",
+      "source": "第三批走查计划 F14；09:15至09:29离线复现",
+      "evidence": "verified",
+      "found_by": "maintainer_found",
+      "rootcause_origin": "now",
+      "missed_shape": "time_sequence"
+    },
+    {
+      "id": "S65",
+      "symptom": "行情源时间比本机快1秒即被误判为过期，触发不必要备用请求",
+      "component": "行情时钟偏差",
+      "channel": "shipped_unnoticed",
+      "introduced_version": null,
+      "introduced_note": null,
+      "found_version": "1.4.121",
+      "fixed_version": "1.4.122",
+      "failed_lines": [
+        "verify"
+      ],
+      "why_missed": "quote_is_current将所有负时间差一律判过期，没有允许小范围时钟偏差",
+      "defense_added": [
+        "允许5秒负偏差、diagnostics时钟偏差字段、tests/test_task7_quote_staleness.py"
+      ],
+      "observed_at": null,
+      "observed_origin": "none",
+      "rootcause_at": "2026-12-03 13:03:46+08:00",
+      "locate_unknown_reason": "由维护者走查发现，不是用户报回；没有首次出现时刻，不计定位时长。",
+      "source": "第三批走查计划 F15；源时间领先1秒离线复现",
+      "evidence": "verified",
+      "found_by": "maintainer_found",
+      "rootcause_origin": "now",
+      "missed_shape": "boundary_value"
+    },
+    {
+      "id": "S66",
+      "symptom": "断网时分时请求保持1秒快速重试，连接尝试持续过量",
+      "component": "分时退避",
+      "channel": "shipped_unnoticed",
+      "introduced_version": null,
+      "introduced_note": null,
+      "found_version": "1.4.121",
+      "fixed_version": "1.4.122",
+      "failed_lines": [
+        "verify"
+      ],
+      "why_missed": "快速重试窗口耗尽后仍回到1秒节奏，未为连续失败建立退避状态",
+      "defense_added": [
+        "2/4/8至30秒退避决策、tests/test_task7_quote_staleness.py"
+      ],
+      "observed_at": null,
+      "observed_origin": "none",
+      "rootcause_at": "2026-12-03 13:03:48+08:00",
+      "locate_unknown_reason": "由维护者走查发现，不是用户报回；没有首次出现时刻，不计定位时长。",
+      "source": "第三批走查计划 F16；展开状态重试节奏审查",
+      "evidence": "verified",
+      "found_by": "maintainer_found",
+      "rootcause_origin": "now",
+      "missed_shape": "time_sequence"
+    },
+    {
+      "id": "S67",
+      "symptom": "诊断上传可能带出目标价价位和备注",
+      "component": "诊断隐私",
+      "channel": "shipped_unnoticed",
+      "introduced_version": null,
+      "introduced_note": null,
+      "found_version": "1.4.121",
+      "fixed_version": null,
+      "failed_lines": [
+        "none"
+      ],
+      "why_missed": "诊断导出仅做通用敏感信息脱敏，未对目标价语义字段做摘要化",
+      "defense_added": [
+        "另立项：E5不做，保留诊断隐私审查结论"
+      ],
+      "observed_at": null,
+      "observed_origin": "none",
+      "rootcause_at": "2026-12-03 13:03:49+08:00",
+      "locate_unknown_reason": "由维护者走查发现，不是用户报回；没有首次出现时刻，不计定位时长。",
+      "source": "第三批走查计划 F3；E5决定本轮不修",
+      "evidence": "verified",
+      "found_by": "maintainer_found",
+      "rootcause_origin": "now",
+      "missed_shape": "sample_class"
+    },
+    {
+      "id": "S68",
+      "symptom": "更新清单没有有效期，缓存缺失时可能接受旧清单",
+      "component": "更新安全",
+      "channel": "shipped_unnoticed",
+      "introduced_version": null,
+      "introduced_note": null,
+      "found_version": "1.4.121",
+      "fixed_version": null,
+      "failed_lines": [
+        "none"
+      ],
+      "why_missed": "客户端只依赖本地缓存比较发布时间，缺少签名清单的有效期语义",
+      "defense_added": [
+        "另立项：更新清单有效期与重放保护"
+      ],
+      "observed_at": null,
+      "observed_origin": "none",
+      "rootcause_at": "2026-12-03 13:03:50+08:00",
+      "locate_unknown_reason": "由维护者走查发现，不是用户报回；没有首次出现时刻，不计定位时长。",
+      "source": "第三批走查计划 F5；另立项",
+      "evidence": "verified",
+      "found_by": "maintainer_found",
+      "rootcause_origin": "now",
+      "missed_shape": "stale_rule"
+    },
+    {
+      "id": "S69",
+      "symptom": "安装包签名身份未锚定，更新助手锚定分支未生效",
+      "component": "更新安全",
+      "channel": "shipped_unnoticed",
+      "introduced_version": null,
+      "introduced_note": null,
+      "found_version": "1.4.121",
+      "fixed_version": null,
+      "failed_lines": [
+        "none"
+      ],
+      "why_missed": "签名身份常量为空，更新助手无法执行证书身份比对",
+      "defense_added": [
+        "另立项：安装包签名身份锚定"
+      ],
+      "observed_at": null,
+      "observed_origin": "none",
+      "rootcause_at": "2026-12-03 13:03:51+08:00",
+      "locate_unknown_reason": "由维护者走查发现，不是用户报回；没有首次出现时刻，不计定位时长。",
+      "source": "第三批走查计划 F6；另立项",
+      "evidence": "verified",
+      "found_by": "maintainer_found",
+      "rootcause_origin": "now",
+      "missed_shape": "sample_class"
+    },
+    {
+      "id": "S70",
+      "symptom": "反馈队列数据库损坏后上传功能长期不可用",
+      "component": "反馈存储",
+      "channel": "shipped_unnoticed",
+      "introduced_version": null,
+      "introduced_note": null,
+      "found_version": "1.4.121",
+      "fixed_version": null,
+      "failed_lines": [
+        "none"
+      ],
+      "why_missed": "反馈队列构造失败后只停留在未就绪状态，没有隔离重建策略",
+      "defense_added": [
+        "另立项：反馈库损坏恢复"
+      ],
+      "observed_at": null,
+      "observed_origin": "none",
+      "rootcause_at": "2026-12-03 13:03:52+08:00",
+      "locate_unknown_reason": "由维护者走查发现，不是用户报回；没有首次出现时刻，不计定位时长。",
+      "source": "第三批走查计划 F9；另立项",
+      "evidence": "verified",
+      "found_by": "maintainer_found",
+      "rootcause_origin": "now",
+      "missed_shape": "fault_injection"
+    },
+    {
+      "id": "S71",
+      "symptom": "人脸守卫测试跨文件合跑受PyObjC替身污染，验证可信度下降",
+      "component": "测试隔离",
+      "channel": "gate_liar",
+      "introduced_version": null,
+      "introduced_note": null,
+      "found_version": "1.4.121",
+      "fixed_version": null,
+      "failed_lines": [
+        "verify"
+      ],
+      "why_missed": "跨文件替身未完整还原，单测独立运行无法暴露共享进程污染",
+      "defense_added": [
+        "另立项：PyObjC替身进程级隔离"
+      ],
+      "observed_at": null,
+      "observed_origin": "none",
+      "rootcause_at": "2026-12-03 13:03:54+08:00",
+      "locate_unknown_reason": "由维护者走查发现，不是用户报回；没有首次出现时刻，不计定位时长。",
+      "source": "第三批走查计划 F10；另立项",
+      "evidence": "verified",
+      "found_by": "maintainer_found",
+      "rootcause_origin": "now",
+      "missed_shape": "sample_class"
+    },
+    {
+      "id": "S72",
+      "symptom": "目标价提醒外发队列在投递持续失败时跨日补发旧提醒",
+      "component": "目标价提醒",
+      "channel": "shipped_unnoticed",
+      "introduced_version": null,
+      "introduced_note": null,
+      "found_version": "1.4.121",
+      "fixed_version": null,
+      "failed_lines": [
+        "none"
+      ],
+      "why_missed": "外发事件没有过期时间，失败后永久按固定间隔重投",
+      "defense_added": [
+        "另立项：提醒外发队列过期时间"
+      ],
+      "observed_at": null,
+      "observed_origin": "none",
+      "rootcause_at": "2026-12-03 13:03:55+08:00",
+      "locate_unknown_reason": "由维护者走查发现，不是用户报回；没有首次出现时刻，不计定位时长。",
+      "source": "第三批走查计划 F17；另立项",
+      "evidence": "verified",
+      "found_by": "maintainer_found",
+      "rootcause_origin": "now",
+      "missed_shape": "time_sequence"
+    },
+    {
+      "id": "S73",
+      "symptom": "摄像头防窥开启时系统处理CPU约40%，需要后续评估优化",
+      "component": "耗电优化",
+      "channel": "shipped_unnoticed",
+      "introduced_version": null,
+      "introduced_note": null,
+      "found_version": "1.4.121",
+      "fixed_version": null,
+      "failed_lines": [
+        "none"
+      ],
+      "why_missed": "系统Vision处理是当前防窥能力成本，E4决定本轮不以牺牲防窥换取功耗",
+      "defense_added": [
+        "跟踪项：保持现状，后续评估采集档位或间歇采集"
+      ],
+      "observed_at": null,
+      "observed_origin": "none",
+      "rootcause_at": "2026-12-03 13:03:56+08:00",
+      "locate_unknown_reason": "由维护者走查发现，不是用户报回；没有首次出现时刻，不计定位时长。",
+      "source": "第三批走查计划 F4；E4=B保持防窥现状，另行评估",
+      "evidence": "verified",
+      "found_by": "maintainer_found",
+      "rootcause_origin": "now",
+      "missed_shape": "real_environment"
     }
   ],
   "rounds": [
@@ -5860,6 +6328,22 @@
         "生产脚本审查锁：离线发布 flow harness 固定 build_release.sh 审查摘要并测试资格阶段。"
       ],
       "zero_reason": "本轮仅修复发布会话锁资格与收尾：严格排除运行时会话锁、规范 helper 启动时刻并锁定审查基线；完整回归、公开快照与候选隔离交付均未发现已发布逃逸。"
+    },
+    {
+      "version": "1.4.122",
+      "date": "2026-12-03",
+      "reviewed": true,
+      "escapes_this_round": 1,
+      "defense_added": [
+        "N37：真实窗口更新端口契约，tests/test_update_window_contract.py",
+        "2027休市表与在线月表优先：tests/test_calendar.py",
+        "无目标价真实入口零写盘：tests/test_no_target_write.py",
+        "坏库隔离与原子备份：tests/test_target_store_self_heal.py、tests/test_v165_config.py、tests/test_round50_config.py",
+        "目标价市场前缀与锁超时补读：tests/test_target_commit_retry.py",
+        "行情过期、竞价分时、时钟偏差和退避：tests/test_task7_quote_staleness.py",
+        "维护者走查台账契约：tests/test_quality_trend_reports.py"
+      ],
+      "zero_reason": null
     }
   ],
   "comparison_policy": {

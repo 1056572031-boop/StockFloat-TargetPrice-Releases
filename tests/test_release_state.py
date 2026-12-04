@@ -56,6 +56,75 @@ class ReleaseStateCase(SFCase):
         self.ota.write_text(json.dumps({"version": self.version, "archive": {
             "sha256": release.evidence.sha256_file(self.archive), "size": self.archive.stat().st_size}}))
 
+    def test_explicit_frozen_readback_accepts_maintenance_but_rejects_changed_evidence(self):
+        from tools import release_readback
+        self.candidate()
+        record = self.record()
+        with mock.patch.object(release.evidence, "verify_release_candidate", return_value=[]):
+            self.begin_bound_candidate(record)
+        (self.root / "x.py").write_text("value = 2\n")
+        self.git("add", "x.py")
+        self.git("commit", "-qm", "maintenance fixture")
+        with self.assertRaises(ValueError):
+            release_readback.validate_readback_state(self.root, self.state, frozen=False)
+        result = release_readback.validate_readback_state(self.root, self.state, frozen=True)
+        self.assertEqual(result["stage"], "released_pending_acceptance")
+        self.archive.write_bytes(b"tampered")
+        with self.assertRaises(ValueError):
+            release_readback.validate_readback_state(self.root, self.state, frozen=True)
+
+    def test_explicit_frozen_readback_rejects_changed_bound_quality(self):
+        from tools import release_readback
+        self.candidate()
+        record = self.record()
+        with mock.patch.object(release.evidence, "verify_release_candidate", return_value=[]):
+            self.begin_bound_candidate(record)
+        record.write_text("tampered")
+        with self.assertRaises(ValueError):
+            release_readback.validate_readback_state(self.root, self.state, frozen=True)
+
+    def test_explicit_frozen_readback_rejects_state_identity_drift(self):
+        from tools import release_readback
+        self.candidate()
+        record = self.record()
+        with mock.patch.object(release.evidence, "verify_release_candidate", return_value=[]):
+            self.begin_bound_candidate(record)
+        original = json.loads(self.state.read_text())
+        changes = (("source", "head", "wrong"), ("source", "gate_fingerprint", "wrong"),
+                   ("source", "gate_input_count", -1),
+                   (None, "version", "wrong"), (None, "generation", -1),
+                   ("candidate_identity", "candidate_generation", -1))
+        for group, key, value in changes:
+            with self.subTest(group=group, key=key):
+                changed = json.loads(json.dumps(original))
+                (changed[group] if group else changed)[key] = value
+                release.release_anchor.write_atomic(self.state, changed)
+                with self.assertRaises(ValueError):
+                    release_readback.validate_readback_state(self.root, self.state, frozen=True)
+        release.release_anchor.write_atomic(self.state, original)
+
+    def test_finish_can_use_explicit_frozen_identity_after_maintenance_commit(self):
+        state = self.candidate()
+        record = self.record()
+        with mock.patch.object(release.evidence, "verify_release_candidate", return_value=[]):
+            pending = self.begin_bound_candidate(record)
+        complete = self.record(complete=True)
+        value = json.loads(complete.read_text())
+        value["artifact_fingerprint"] = {"source": pending["source"]["gate_fingerprint"]}
+        complete.write_text(json.dumps(value))
+        readback = self.root / "build/readback.json"
+        readback.write_text(json.dumps(self.acceptance_value(pending)))
+        walkthrough = self.walkthrough(pending)
+        (self.root / "maintenance.py").write_text("maintenance = True\n")
+        self.git("add", "maintenance.py")
+        self.git("commit", "-qm", "maintenance after published candidate")
+        with mock.patch.object(release, "validate", side_effect=ValueError("current source drift")):
+            with self.assertRaises(ValueError):
+                release.finish(self.root, self.state, complete, readback, walkthrough, frozen=False)
+        with mock.patch.object(release, "validate", side_effect=ValueError("current source drift")):
+            result = release.finish(self.root, self.state, complete, readback, walkthrough, frozen=True)
+        self.assertEqual(result["stage"], "complete")
+
     def git(self, *args):
         return subprocess.run(["git", "-C", str(self.root), *args], env=self.env, check=True,
                               capture_output=True, text=True)

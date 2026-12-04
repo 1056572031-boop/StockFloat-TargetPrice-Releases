@@ -112,7 +112,7 @@ class _Host:
                  "_handle_update_prompt_answer", "_handle_update_progress",
                  "_handle_update_download", "_update_nap_policy", "_apply_icons",
                  "_repaint_now", "_sync_dot_timer", "_auto_width",
-                 "_is_trading_time", "_icons_pending")
+                 "_refresh_quote_staleness", "_is_trading_time", "_icons_pending")
         for n in names:
             _wire(self, **{n: self._rec(n)})
 

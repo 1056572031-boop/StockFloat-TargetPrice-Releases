@@ -121,6 +121,48 @@ class PolicyTests(SFCase):
                        existing, concurrent], commands)
         self.assertEqual(commands[-1], ["/usr/bin/security", "lock-keychain", str(keychain)])
 
+    def test_unlock_retries_only_the_transient_keychain_error(self):
+        keychain = self.root / "identity.keychain-db"
+        calls = []
+
+        def run(args):
+            calls.append(args)
+            if args[:2] == ["/usr/bin/security", "list-keychains"]:
+                return ""
+            if args[:2] == ["/usr/bin/security", "unlock-keychain"] and sum(
+                    item[:2] == args[:2] for item in calls) == 1:
+                raise ValueError("security failed (182): SecKeychainUnlock: UNIX[Invalid argument]")
+            return ""
+
+        with mock.patch.object(S, "check_material", return_value="private-password"), \
+                mock.patch.object(S, "run", side_effect=run), \
+                mock.patch.object(S.time, "sleep") as sleep:
+            with S.signing_keychain(self.policy, self.root):
+                pass
+        self.assertEqual(sum(call[:2] == ["/usr/bin/security", "unlock-keychain"]
+                             for call in calls), 2)
+        sleep.assert_called_once()
+
+    def test_unlock_does_not_retry_other_security_errors(self):
+        keychain = self.root / "identity.keychain-db"
+        calls = []
+
+        def run(args):
+            calls.append(args)
+            if args[:2] == ["/usr/bin/security", "list-keychains"]:
+                return ""
+            if args[:2] == ["/usr/bin/security", "unlock-keychain"]:
+                raise ValueError("security failed (1): denied")
+            return ""
+
+        with mock.patch.object(S, "check_material", return_value="private-password"), \
+                mock.patch.object(S, "run", side_effect=run):
+            with self.assertRaisesRegex(ValueError, "denied"):
+                with S.signing_keychain(self.policy, self.root):
+                    pass
+        self.assertEqual(sum(call[:2] == ["/usr/bin/security", "unlock-keychain"]
+                             for call in calls), 1)
+
     def test_existing_search_list_membership_is_not_removed(self):
         keychain = self.root / "identity.keychain-db"
         with mock.patch.object(S, "check_material", return_value="private-password"), \

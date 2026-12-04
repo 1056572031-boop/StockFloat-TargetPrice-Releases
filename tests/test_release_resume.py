@@ -635,6 +635,7 @@ class ProcessGroupTests(_TempCase):
             def __init__(self, real):
                 self.real = real
                 self.interrupted = False
+                self.partial_output = b""
 
             @property
             def pid(self):
@@ -650,6 +651,7 @@ class ProcessGroupTests(_TempCase):
                     deadline = time.monotonic() + 5.0
                     while time.monotonic() < deadline and not self.real.stdout.peek(1):
                         time.sleep(0.01)
+                    self.partial_output = self.real.stdout.peek(128)
                     raise KeyboardInterrupt()
                 return self.real.communicate(*args, **kwargs)
 
@@ -663,16 +665,12 @@ class ProcessGroupTests(_TempCase):
             resume.run_group(["/bin/sh", "-c", self.SCRIPT], timeout=30.0, popen=spying_popen,
                              **self.start_args())
         proc = proc_ref["proc"]
+        pid = self.grandchild_pid(proc.partial_output.decode())
+        self.addCleanup(lambda: process_alive(pid) and os.kill(pid, 9))
         self.assertTrue(self.wait_until_false(lambda: proc.poll() is None, timeout=5.0),
                         "打断之后直接子进程也必须已经退出")
-        try:
-            os.killpg(proc.pid, 0)
-            group_alive = True
-        except ProcessLookupError:
-            group_alive = False
-        if group_alive:
-            os.killpg(proc.pid, 9)
-        self.assertFalse(group_alive, "打断之后整个进程组都必须已经被杀")
+        self.assertTrue(self.wait_until_false(lambda: process_alive(pid), timeout=5.0),
+                        "打断之后孙进程也必须已经退出")
 
     def test_a_group_that_already_exited_is_not_an_error_when_the_kill_comes_late(self):
         class RacingProc:

@@ -284,7 +284,10 @@ def audit_public_history_api(tip: str, home: str, secrets=()) -> bool:
             if blob.get("encoding") != "base64":
                 raise ValueError("Public history API blob encoding is not base64: " + name)
             try:
-                encoded = "".join(str(blob.get("content") or "").split())
+                content = blob.get("content")
+                if not isinstance(content, str) or not content.strip():
+                    raise ValueError("missing blob content")
+                encoded = "".join(content.split())
                 data = base64.b64decode(encoded, validate=True)
             except (ValueError, TypeError) as exc:
                 raise ValueError("Public history API blob is invalid: " + name) from exc

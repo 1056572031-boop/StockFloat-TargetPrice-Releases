@@ -75,7 +75,7 @@ test("the build injects the version and the real DMG size, inlines the template 
 // 部署后的读回清单（deploy-pages.mjs 的 assetNames）必须与构建出的页面实际引用的素材完全一致：
 // 漏一项，那份素材上线后坏了也没人发现（第 2 张视频接入时就漏过一次，改完测试仍全绿）；多一项，读回会白白 404。
 // 为什么读源码字符串：deploy-pages.mjs 一导入就会开始真实部署，没有可以直接调用的函数，只能把数组字面量取出来求值。
-test("the deploy readback list names exactly the assets the built page references", () => {
+test("the deploy readback list names exactly the assets the built page references", async () => {
   const src = readFileSync(join(serviceDir, "deploy-pages.mjs"), "utf8");
   const start = src.indexOf("const assetNames = [");
   assert.ok(start >= 0, "找不到 assetNames，读回清单被改名或删了");
@@ -86,6 +86,11 @@ test("the deploy readback list names exactly the assets the built page reference
   const { work, out } = build({ SF_DMG_PATH: "/nonexistent/Skyrocket-V9.8.7.dmg", HOME: mkdtempSync(join(tmpdir(), "dl-home-")) });
   try {
     const worker = readFileSync(join(out, "_worker.js"), "utf8");
+    const built = await import(pathToFileURL(join(out, "_worker.js")).href);
+    const pageHtml = built.page("9.8.7", 0);
+    const primaryDownloadTag = pageHtml.match(/<a\b(?=[^>]*\bdata-dl\b)(?=[^>]*\bhref="\/download\?)[^>]*>/)?.[0] || "";
+    assert.ok(primaryDownloadTag, "主下载链接必须同时登记 data-dl 与下载入口，不依赖属性顺序");
+    assert.ok(/\bdata-dl\b/.test(primaryDownloadTag) && /\bhref="\/download\?/.test(primaryDownloadTag));
     const referenced = new Set([...worker.matchAll(/\/assets\/([A-Za-z0-9._-]+)\?v=[0-9a-f]{10}/g)].map(match => match[1]));
     assert.ok(referenced.size >= 30, "页面引用的素材数不对，正则可能失效");
     assert.deepEqual(names.filter(name => !referenced.has(name)).sort(), [], "读回了页面并不引用的素材");

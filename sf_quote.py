@@ -42,6 +42,7 @@ import threading
 import time
 import unicodedata
 import urllib.request, urllib.parse
+from zoneinfo import ZoneInfo
 from sf_constants import (CONFIG_PATH, EASTMONEY_SEARCH_URL, EASTMONEY_TOKEN_DEFAULT,
                           FG_DIM, MINUTE_HTTP_RETRIES, MINUTE_HTTP_TIMEOUT,
                           MINUTE_URL, MINUTE_URL_FALLBACK, QUOTE_URL,
@@ -100,6 +101,15 @@ def _hong_kong_market_session(now):
     return None
 
 
+def _us_market_is_open(now):
+    """Return whether New York regular trading is open at the given Beijing time."""
+    eastern = now.astimezone(ZoneInfo("America/New_York"))
+    if eastern.weekday() >= 5:
+        return False
+    minute = eastern.hour * 60 + eastern.minute
+    return 9 * 60 + 30 <= minute <= 16 * 60
+
+
 def quote_is_current(quote, now=None):
     """Real responses require source time; ordinary dict callers keep compatibility."""
     if not isinstance(quote, QuoteData) or getattr(quote, "_plain_quote", False):
@@ -111,10 +121,15 @@ def quote_is_current(quote, now=None):
     if now.tzinfo is None:
         now = now.replace(tzinfo=datetime.timezone(datetime.timedelta(hours=8)))
     age = (now - stamp).total_seconds()
-    if age < 0:
+    source_code = str(getattr(quote, "source_code", "")).lower()
+    is_hong_kong = source_code.startswith("hk")
+    is_a_share = source_code.startswith(("sh", "sz", "bj"))
+    # Only A-share source clocks can lead the local clock by a few seconds.
+    # Hong Kong and US quotes retain their strict future-time rejection.
+    if age < (-5 if is_a_share else -0.000001):
         return False
     # 港股午休和收市竞价仍属于当日有效交易阶段；连续竞价沿用两分钟新鲜度。
-    if str(getattr(quote, "source_code", "")).lower().startswith("hk"):
+    if is_hong_kong:
         session = _hong_kong_market_session(now)
         if session == "auction":
             source_minute = stamp.hour * 60 + stamp.minute
@@ -125,6 +140,16 @@ def quote_is_current(quote, now=None):
         if session == "continuous":
             return stamp.date() == now.date() and 0 <= age <= 120
         return stamp.date() == now.date() and 0 <= age <= 120
+    if source_code.startswith("us"):
+        if _us_market_is_open(now):
+            return stamp.date() == now.date() and 0 <= age <= 120
+        return stamp.date() == now.date()
+    if minute_auction_waiting(now, quote.source_code):
+        day = now.date() - datetime.timedelta(days=1)
+        for _ in range(32):
+            if day.weekday() < 5 and not is_holiday(day):
+                return stamp.date() == day
+            day -= datetime.timedelta(days=1)
     if _is_trading_time(now):
         return stamp.date() == now.date() and age <= 120
     day = now.date()
@@ -703,6 +728,18 @@ def _is_trading_time(now=None):
     return (9 * 60 + 15 <= hm <= 11 * 60 + 30) or (13 * 60 <= hm <= 15 * 60)
 
 
+def minute_auction_waiting(now=None, code=""):
+    """Return whether an A-share pre-open minute response is expected to be empty."""
+    if not str(code).lower().startswith(("sh", "sz", "bj")):
+        return False
+    if now is None:
+        now = _beijing_now()
+    if now.weekday() >= 5 or is_holiday(now.date()):
+        return False
+    minute = now.hour * 60 + now.minute
+    return 9 * 60 + 15 <= minute < 9 * 60 + 30
+
+
 def auction_status(now=None):
     """交易日的集合竞价阶段；09:25 后保留实时刷新但不冒充竞价中。"""
     if now is None:
@@ -1109,7 +1146,7 @@ def fetch_minute(code):
     primary_empty = False
     try:
         pts = _fetch_minute_primary(code)
-        if pts or not _is_trading_time():
+        if pts or not _is_trading_time() or minute_auction_waiting(code=code):
             _reset_format_error("minute")
             if pts:
                 _LAST_MINUTE_SOURCE = "primary"

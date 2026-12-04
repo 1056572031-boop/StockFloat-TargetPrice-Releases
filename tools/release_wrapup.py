@@ -399,6 +399,82 @@ def retire(repo: Path, tree: Path, base: str, allow: list[str], trash: Path,
     return result
 
 
+ARCHIVE_REQUIRED_FILES = (
+    "quality-v{version}.json",
+    "quality-v{version}.manifest.json",
+    "quality-v{version}-complete.json",
+    "quality-v{version}-complete.manifest.json",
+    "post_release.json",
+    "publish.log",
+    "online-manifest.json",
+)
+
+
+def archive_path(repo: Path, relative: str) -> Path:
+    candidate = PurePosixPath(relative)
+    if (candidate.is_absolute() or candidate.as_posix() != relative
+            or ".." in candidate.parts or "." in candidate.parts):
+        raise WrapupError("unsafe archived evidence path: " + relative)
+    path = repo / relative
+    current = repo
+    for part in candidate.parts:
+        current /= part
+        if current.is_symlink():
+            raise WrapupError("archived evidence path must not contain a symlink: " + relative)
+    try:
+        path.resolve(strict=True).relative_to(repo.resolve())
+    except (OSError, ValueError) as exc:
+        raise WrapupError("unsafe archived evidence path: " + relative) from exc
+    return path
+
+
+def archive_commit_paths(repo: Path, version: str, label: str | None = None) -> list[str]:
+    """Return the exact commit scope for one version's archive, fail-closed."""
+    index_path = repo / ARCHIVE_DIR / INDEX_NAME
+    index = read_json(index_path)
+    try:
+        folder_name = release_identity.archive_folder_name(version, label)
+    except ValueError as exc:
+        raise WrapupError(str(exc)) from exc
+    folder = "%s/%s/" % (ARCHIVE_DIR, folder_name)
+    entries = []
+    for entry in index.get("files", []):
+        if not isinstance(entry, dict) or not isinstance(entry.get("to"), str):
+            continue
+        relative = entry["to"]
+        archive_path(repo, relative)
+        if relative.startswith(folder):
+            entries.append(entry)
+    if not entries:
+        raise WrapupError("archive index has no entries for %s" % folder_name)
+    expected_paths = {folder + template.format(version=version) for template in ARCHIVE_REQUIRED_FILES}
+    actual_paths = {entry["to"] for entry in entries}
+    if actual_paths != expected_paths:
+        raise WrapupError("missing required archive evidence for %s" % folder_name)
+    receipt = read_json(archive_path(repo, folder + "post_release.json"))
+    if receipt.get("archive_label") != label:
+        raise WrapupError("archive label %r does not match %r" % (receipt.get("archive_label"), label))
+    paths = [ARCHIVE_DIR + "/" + INDEX_NAME]
+    for entry in entries:
+        relative = entry["to"]
+        path = archive_path(repo, relative)
+        if not path.is_file():
+            raise WrapupError("missing archived evidence: " + relative)
+        expected = entry.get("sha256")
+        actual = sha256_file(path)
+        if actual != expected:
+            raise WrapupError("archived evidence hash mismatch: %s" % relative)
+        paths.append(relative)
+    return paths
+
+
+def validate_archive_commit_scope(repo: Path, version: str, paths: list[str],
+                                  label: str | None = None) -> None:
+    """Require an archive commit to contain every required evidence file, exactly."""
+    expected = archive_commit_paths(repo, version, label)
+    if sorted(paths) != sorted(expected):
+        raise WrapupError("archive commit must include index and every archived evidence file for %s"
+                          % release_identity.archive_folder_name(version, label))
 def check_paths(paths: list[str]) -> None:
     """Same exact-file scope rule commit_preflight enforces: distinct, relative, no '..'."""
     bad = [p for p in paths if not p or p != PurePosixPath(p).as_posix() or p.startswith("/")
@@ -562,9 +638,12 @@ def check_ready(repo: Path, paths: list[str], message_file: Path, author: str | 
 
 
 def commit(repo: Path, paths: list[str], message_file: Path, author: str | None, expected_head: str | None,
-           apply: bool, timeout: float = 1800, log: Path | None = None) -> dict[str, Any]:
+           apply: bool, timeout: float = 1800, log: Path | None = None,
+           archive_version: str | None = None, label: str | None = None) -> dict[str, Any]:
     """Stage exactly `paths`, run commit_preflight, commit through the real hook, check the result."""
     ready = check_ready(repo, paths, message_file, author, expected_head)
+    if archive_version is not None:
+        validate_archive_commit_scope(repo, archive_version, paths, label)
     branch, head, message, identity = ready["branch"], ready["head"], ready["message"], ready["identity"]
     result: dict[str, Any] = {key: ready[key] for key in ("branch", "head", "paths", "author")}
     print("commit on %s (HEAD %s) as %s <%s>: %s" % (branch, head[:12], *identity, ", ".join(paths)))
@@ -782,6 +861,10 @@ def main(argv: list[str] | None = None) -> int:
     com.add_argument("--expected-head", help="full SHA the scope was approved against")
     com.add_argument("--timeout", type=float, default=1800, help="seconds the hook may take")
     com.add_argument("--log", type=Path, help="where the hook output goes (default: a temp file)")
+    com.add_argument("--archive-version", type=version_arg,
+                     help="strict archive commit: require index and every required archive evidence file")
+    com.add_argument("--label", type=label_arg,
+                     help="same-version re-release label paired with --archive-version")
     com.add_argument("--apply", action="store_true")
     psh = sub.add_parser("push", help="fast-forward push the checked-out branch and read it back")
     psh.add_argument("--repo", type=Path, default=Path.cwd())
@@ -793,7 +876,7 @@ def main(argv: list[str] | None = None) -> int:
         repo = repo_root(args.repo)
         if args.command == "commit":
             commit(repo, args.path, args.message_file, args.author, args.expected_head, args.apply,
-                   args.timeout, args.log)
+                   args.timeout, args.log, args.archive_version, args.label)
         elif args.command == "push":
             push(repo, args.branch, args.to, args.apply)
         elif args.command == "archive":

@@ -274,8 +274,9 @@ export function readbackCacheHit(entry, stamp) {
 
 // 读回时只对"网络类"失败重试一次；404、类型不对这类立刻判红。
 export function shouldRetryReadback(error) {
-  const text = `${error?.name || ""} ${error?.message || ""}`;
-  return /timeout|aborted|fetch failed|ECONN|UND_ERR|EAI_AGAIN|socket/i.test(text);
+  if (error?.name === 'AbortError' || error?.name === 'TimeoutError') return true;
+  const text = String(error?.message || '');
+  return /timeout|fetch failed|ECONN|UND_ERR|EAI_AGAIN|socket/i.test(text);
 }
 
 // 清理任务的源码摘要：源码没变就不重新上传（上传一次约 45 秒）。

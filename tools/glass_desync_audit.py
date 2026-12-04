@@ -252,6 +252,41 @@ def _owner_matches(name, needle):
     return bool(needle) and needle in str(name or "")
 
 
+def watch_report(rows):
+    """把已采集的两窗样本归结为可序列化旁观结论，不读取 Quartz 或等待系统时钟。"""
+    if len(rows) < 5:
+        return 1, {"frames": len(rows), "verdict": "采样不足，无法判断拖动和错位"}
+    desync = [max(abs(row[2] - row[5]), abs(row[3] - row[6])) for row in rows]
+    tail = desync[-125:]
+    moved = max(max(abs(row[2] - rows[0][2]), abs(row[3] - rows[0][3])) for row in rows)
+    worst_index = max(range(len(desync)), key=lambda index: desync[index])
+    worst_row = rows[worst_index]
+    report = {
+        "frames": len(rows),
+        "moved_px": round(moved, 1),
+        "real_desync_max_px": round(max(desync), 1),
+        "real_desync_final_px": round(max(tail), 1),
+        "self_healed": max(tail) <= 2.0,
+        "worst": {
+            "t_ms": round(worst_row[0], 1),
+            "desync_px": round(desync[worst_index], 1),
+            "content": [int(worst_row[1]), worst_row[2], worst_row[3]],
+            "glass": [int(worst_row[4]), worst_row[5], worst_row[6]],
+        },
+        "verdict": None,
+    }
+    if moved < 20.0:
+        report["verdict"] = ("两窗位置几乎没变（最大位移 %.0fpx）→ 这一轮没真的拖动，"
+                             "数据无效，请重来一次" % moved)
+    elif report["self_healed"]:
+        report["verdict"] = ("拖过之后背景层与内容窗**已对齐**（最后 1 秒最大错位 %.1fpx）"
+                             % max(tail))
+    else:
+        report["verdict"] = ("松手最后 1 秒仍差 %.1fpx → 永久脱节复现，把上面这段数字发我"
+                             % max(tail))
+    return 0, report
+
+
 def watch(seconds, owner, gap_s=0.008):
     """旁观**已经在跑的那个正式版**：只读 WindowServer，不建窗、不发事件、不碰配置。
 
@@ -290,40 +325,13 @@ def watch(seconds, owner, gap_s=0.008):
             rows.append(((time.perf_counter() - t0) * 1000.0,
                          a[0], a[1], a[2], c[0], c[1], c[2]))
         time.sleep(gap_s)
-    if len(rows) < 5:
+    code, report = watch_report(rows)
+    if code:
         print("!! 只采到 %d 帧两窗同时在屏的样本（程序没在跑？owner 不对？"
               "还是只有一扇窗开着？）" % len(rows))
-        return 1
-    desync = [max(abs(r[2] - r[5]), abs(r[3] - r[6])) for r in rows]
-    tail = desync[-125:]                       # 最后约 1 秒
-    moved = max(max(abs(r[2] - rows[0][2]), abs(r[3] - rows[0][3])) for r in rows)
-    wi = max(range(len(desync)), key=lambda i: desync[i])
-    w = rows[wi]
-    worst = {"t_ms": round(w[0], 1), "desync_px": round(desync[wi], 1),
-             "content": [int(w[1]), w[2], w[3]], "glass": [int(w[4]), w[5], w[6]]}
-    # 一次成型：先建一个"全是数字"的 dict、再往里塞 dict/str，会被 mypy 锁成
-    # dict[str, float|int|None] 然后每笔后续赋值都报 incompatible —— 与其到处
-    # 标注，不如把这份报告一次算完。
-    res = {
-        "frames": len(rows),
-        "moved_px": round(moved, 1),
-        "real_desync_max_px": round(max(desync), 1),
-        "real_desync_final_px": round(max(tail), 1),
-        "self_healed": max(tail) <= 2.0,
-        "worst": worst,
-        "verdict": None,
-    }
-    if moved < 20.0:
-        res["verdict"] = ("两窗位置几乎没变（最大位移 %.0fpx）→ 这一轮没真的拖动，"
-                          "数据无效，请重来一次" % moved)
-    elif res["self_healed"]:
-        res["verdict"] = ("拖过之后背景层与内容窗**已对齐**（最后 1 秒最大错位 %.1fpx）"
-                          % max(tail))
-    else:
-        res["verdict"] = ("松手最后 1 秒仍差 %.1fpx → 永久脱节复现，把上面这段数字发我"
-                          % max(tail))
-    print(json.dumps(res, ensure_ascii=False, indent=2))
-    return 0
+        return code
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return code
 
 
 # ============================ 主流程 ============================

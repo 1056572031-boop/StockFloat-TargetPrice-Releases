@@ -171,8 +171,15 @@ def launch(app: Path) -> tuple[int, str]:
     return run(["/usr/bin/open", str(app)])
 
 
-def kill_by_path(fragment: str) -> None:
+def kill_by_path(fragment: str, timeout: float = 5.0) -> None:
+    """终止临时替身后等它从进程表消失，避免污染后续运行态判据。"""
     run(["/usr/bin/pkill", "-f", fragment])
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        rc, _ = run(["/usr/bin/pgrep", "-f", fragment])
+        if rc != 0:
+            return
+        time.sleep(0.05)
 
 
 
@@ -482,28 +489,52 @@ def build_user_dmg(work: Path, tag: str, stamp_script: bool = False,
             make_immutable(inner)
         elif inner_tag != "removable":
             raise NoFixture("不认识的 inner_tag：%s" % inner_tag)
-    if with_icon:
-        # 与 build_release.sh 第 4 步同一步动作：外观是发版链贴上去的，夹具不贴就等于
-        # 测了一个产品里不存在的形状
-        AIC.apply_icon(target_script)
-    if hide_ext:
-        # 顺序照发版链：图标在前、隐藏后缀在后（两者写的是同一条元数据的同一格 flags）
-        AIC.hide_extension(target_script)
     (payload / "Applications").symlink_to("/Applications")
     for name in ("README.md", "SECURITY.md", "LICENSE", "NOTICE.md"):
         (payload / name).write_text(name + "\n", encoding="utf-8")
     (payload / "docs").mkdir()
     (payload / "docs" / "INSTALL.md").write_text("install\n", encoding="utf-8")
     if stamp_script:
-        # 必须在 hdiutil 造卷之前贴：贴完再打镜像，才等于"这个脚本本身被下载过"。
+        # 必须在可写卷内写入后再封装，确保来历标签与 FinderInfo 都按最终卷验收。
         stamp_quarantine(payload / launcher.name)
     image = d / "user.dmg"
+    rw_image = d / "user-rw.dmg"
     vol = "SFPROBE_%s" % uuid.uuid4().hex[:8]
     rc, msg = run(["/usr/bin/hdiutil", "create", "-ov", "-volname", vol,
                    "-fs", "HFS+", "-srcfolder", str(payload),
-                   "-format", "UDZO", str(image)])
+                   "-format", "UDRW", str(rw_image)])
     if rc != 0:
-        raise NoFixture("造 DMG 失败（这条核验的前提就没了）: " + msg[-300:])
+        raise NoFixture("造可写 DMG 失败（这条核验的前提就没了）: " + msg[-300:])
+    mnt = d / "rw-mount"
+    mnt.mkdir()
+    mounted = False
+    try:
+        rc, msg = run(["/usr/bin/hdiutil", "attach", "-nobrowse", "-readwrite",
+                       "-mountpoint", str(mnt), str(rw_image)])
+        if rc != 0:
+            raise NoFixture("挂载可写 DMG 失败: " + msg[-300:])
+        mounted = True
+        target = mnt / launcher.name
+        if with_icon:
+            AIC.apply_icon(target)
+        if hide_ext:
+            AIC.hide_extension(target)
+        rc, msg = run(["/usr/bin/hdiutil", "detach", "-force", str(mnt)])
+        if rc != 0:
+            raise NoFixture("卸载可写 DMG 失败: " + msg[-300:])
+        mounted = False
+    finally:
+        if mounted:
+            cleanup_rc, _cleanup_msg = run(["/usr/bin/hdiutil", "detach", "-force", str(mnt)])
+            if cleanup_rc == 0:
+                mounted = False
+        if not mounted:
+            mnt.rmdir()
+    rc, msg = run(["/usr/bin/hdiutil", "convert", str(rw_image),
+                   "-format", "UDZO", "-imagekey", "zlib-level=9",
+                   "-o", str(image)])
+    if rc != 0:
+        raise NoFixture("压缩最终 DMG 失败: " + msg[-300:])
     stamp_quarantine(image)
     return image, app
 
@@ -683,8 +714,9 @@ def check_dmg_launcher_route(work: Path, stamp_script: bool = False,
             icon_ok, icon_note = AIC.check_icon(script)
             if not icon_ok:
                 return False, "卷内脚本的图标不对：" + icon_note
-        if check_extension and not AIC.extension_hidden(script):
-            return False, ("卷内脚本的显示名仍带 `.command` 后缀（卷里显示为「%s」）"
+        if check_extension and not AIC.finder_info_extension_hidden(script):
+            return False, ("卷内脚本的 FinderInfo 没有隐藏 `.command` 后缀位"
+                           "（卷里显示为「%s」）"
                            % (AIC.displayed_name(script) or script.name))
         if check_appearance and check_icon and check_extension:
             look_ok, look_note = AIC.check(script)
@@ -1122,15 +1154,15 @@ def self_test(work: Path) -> list[tuple[str, bool | None, str]]:
                                       lambda: _mutation_reason(check_dmg_launcher_route(
                                           work / "s7", with_icon=False, fixture="light"),
                                           ("读回的图标与本轮画出来的不像", "系统没能把这枚图标读回来")))))
-    # S8：贴了图标、忘了隐藏 `.command` 后缀 → R2 必须红。
+    # S8：贴了图标、却没写 FinderInfo 的隐藏扩展名位 → R2 必须红。
     #     S7 与 S8 必须分开种：两步写的是**同一条元数据的同一格 flags**。
-    cases.append(("S8 卷内脚本仍露着 .command 后缀",
-                  lambda: mutate_case("S8 卷内脚本仍露着 .command 后缀",
+    cases.append(("S8 卷内脚本缺少 FinderInfo 隐藏位",
+                  lambda: mutate_case("S8 卷内脚本缺少 FinderInfo 隐藏位",
                                       lambda: _mutation_reason(check_dmg_launcher_route(
                                           work / "s8", hide_ext=False, fixture="light",
                                           check_appearance=False, check_icon=False,
                                           check_extension=True),
-                                          ("显示名仍带 `.command` 后缀",)))))
+                                          ("FinderInfo 没有隐藏 `.command` 后缀位",)))))
 
     # ---- 下面是 2026-10-13 对着「一键安装」那四条实测缺陷补的三处种错 ----
     # S9：清除动作退回不递归（`xattr -d`）→ 包内那枚标签活下来 → R2 必须红。

@@ -55,6 +55,17 @@ import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+def _print_holiday_table_reminder(today=None):
+    try:
+        from datetime import date
+        from sf_calendar import holiday_table_reminder
+        message = holiday_table_reminder(today or date.today())
+    except Exception:
+        return
+    if message:
+        print("   WARNING: %s" % message)
 BASELINE = pathlib.Path(__file__).with_name("static_gate_baseline.json")
 
 PRODUCT_SKIP = {"run_tests.py", "setup.py"}
@@ -482,6 +493,7 @@ def main(argv=None) -> int:
             print("   -", b)
     if rc == 0 and not args.quiet:
         print("   静态闸门通过")
+    _print_holiday_table_reminder()
     return rc
 
 

@@ -339,6 +339,21 @@ class TestMain(LaneCase):
         self.assertEqual(rc, 0, out)
         self.assertIn("硬件兜底", out)
 
+    def test_plan_self_check_reuses_its_module_snapshot(self):
+        modules = {}
+
+        def auto_lanes(snapshot=None, weights=None):
+            modules["snapshot"] = snapshot
+            modules["weights"] = weights
+            return 1
+
+        with mock.patch.object(lr, "auto_lanes", side_effect=auto_lanes):
+            checks = lr._plan_checks(self.tmp)  # discipline-ok(R5): 直接验证自检内部调用是否复用既有模块快照，公开 self_test 无法暴露参数。
+
+        self.assertTrue(checks["自动车道数在 1 到上限之间"])
+        self.assertIsInstance(modules["snapshot"], dict)
+        self.assertEqual(modules["weights"], {})
+
     def test_self_test_flag_and_module_entry_point(self):
         before = lr.LANES_DIR
         rc, out = invoke(lr.main, ["--self-test"])

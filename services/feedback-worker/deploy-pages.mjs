@@ -16,13 +16,44 @@ function phase(status, stage, extra = {}) {
   return { schema_version: RECEIPT_SCHEMA_VERSION, status, stage, ...extra };
 }
 
+async function assertNoSymbolicLinkParents(directory) {
+  const absolute = resolve(directory);
+  const parts = absolute.split('/').filter(Boolean);
+  let current = absolute.startsWith('/') ? '/' : '';
+  for (let index = 0; index < parts.length; index += 1) {
+    current = join(current, parts[index]);
+    try {
+      if ((await fs.lstat(current)).isSymbolicLink()) {
+        const systemAlias = index === 0 && (current === '/tmp' || current === '/var');
+        if (!systemAlias) throw new Error('receipt path must not use a symbolic link directory');
+      }
+    } catch (error) {
+      if (error?.code === 'ENOENT') return;
+      throw error;
+    }
+  }
+}
+
 export async function writeReceipt(path, value) {
-  const temporary = `${path}.tmp-${process.pid}-${Date.now()}`;
-  await fs.writeFile(temporary, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
-  await fs.rename(temporary, path);
+  await assertNoSymbolicLinkParents(resolve(path, '..'));
+  try {
+    if ((await fs.lstat(path)).isSymbolicLink()) throw new Error('receipt path must not be a symbolic link');
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+  }
+  const directory = resolve(path, '..');
+  const temporaryDirectory = await fs.mkdtemp(join(directory, '.receipt-'));
+  const temporary = join(temporaryDirectory, 'receipt.json');
+  try {
+    await fs.writeFile(temporary, JSON.stringify(value, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+    await fs.rename(temporary, path);
+  } finally {
+    await fs.rm(temporaryDirectory, { recursive: true, force: true });
+  }
 }
 
 export async function reserveReceipt(directory) {
+  await assertNoSymbolicLinkParents(directory);
   await fs.mkdir(directory, { recursive: true, mode: 0o700 });
   const path = join(directory, 'deployment-receipt.json');
   try {

@@ -20,6 +20,7 @@ import sys
 import tempfile
 import types
 import subprocess
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -29,6 +30,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 
 import verify_install_paths as VIP                  # noqa: E402
+import test_runner as runner                       # noqa: E402
 
 try:
     from _base import SFCase                         # noqa: E402
@@ -194,6 +196,19 @@ class TestRoutesInProcess(RouteCase):
             with self.assertRaisesRegex(VIP.NoFixture, "卸载超时.*3s"):
                 VIP.unmount(mountpoint)
 
+    def test_kill_by_path_returns_when_the_standin_is_already_gone(self):
+        with mock.patch.object(VIP, "run", side_effect=[(1, "no match"), (1, "no match")]) as runner, \
+                mock.patch.object(VIP.time, "sleep") as sleeper:
+            VIP.kill_by_path("gone-standin", timeout=1)
+        self.assertEqual(runner.call_count, 2)
+        sleeper.assert_not_called()
+
+    def test_kill_by_path_waits_once_for_a_terminating_standin(self):
+        with mock.patch.object(VIP, "run", side_effect=[(0, "killed"), (0, "still running"),
+                                                          (1, "gone")]) as runner:
+            VIP.kill_by_path("terminating-standin", timeout=1)
+        self.assertEqual(runner.call_count, 3)
+
     def test_R0_名字同源(self):
         self.assertRoute(VIP.check_name_source(), "R0 应当过：两代顶层名都钉着")
 
@@ -203,6 +218,13 @@ class TestRoutesInProcess(RouteCase):
     def test_R2_卷内双击安装(self):
         self.assertRoute(VIP.check_dmg_launcher_route(self.work, fixture="light"),
                          "R2 应当过：脚本能双击、装完递归无标签、日志落盘")
+
+    def test_R2_accepts_written_finder_info_when_system_keeps_extension_visible(self):
+        with mock.patch.object(VIP.AIC, "check", return_value=(True, "图标和 FinderInfo 已读回")), \
+                mock.patch.object(VIP.AIC, "finder_info_extension_hidden", return_value=True), \
+                mock.patch.object(VIP.AIC, "extension_hidden", return_value=False):
+            self.assertRoute(VIP.check_dmg_launcher_route(self.work, fixture="light"),
+                             "R2 的硬判据是 FinderInfo 位，显示所有扩展名不应阻断安装路线")
 
     def test_R2b_老用户升级(self):
         self.assertRoute(VIP.check_upgrade_route(self.work, fixture="light"),
@@ -233,12 +255,43 @@ class TestRoutesInProcess(RouteCase):
         self.assertFalse(ok)
         self.assertIn("UTF-8 locale", detail)
 
-
         with mock.patch.object(VIP, "user_lang", return_value=None), \
                 mock.patch.object(VIP, "run_helper", side_effect=AssertionError("helper ran")):
             with self.assertRaises(VIP.NoFixture):
                 VIP.check_helper_accepts_both_names(self.work)
 
+
+    def test_safe_fixture_and_command_failures_are_explicit(self):
+        with mock.patch.object(VIP.subprocess, "run", side_effect=OSError("locale unavailable")):
+            self.assertIsNone(VIP.user_lang())
+        with mock.patch.object(VIP, "user_lang", return_value=None):
+            env = VIP.install_env(self.work, "no-locale", lang="auto")
+        self.assertNotIn("LANG", env)
+
+        with mock.patch.object(VIP, "run", return_value=(1, "immutable denied")):
+            with self.assertRaisesRegex(VIP.NoFixture, "上不了 uchg"):
+                VIP.make_immutable(self.work / "fixture")
+            with self.assertRaisesRegex(VIP.NoFixture, "贴不上标签"):
+                VIP.stamp_quarantine(self.work / "fixture")
+            with self.assertRaisesRegex(VIP.NoFixture, "算哈希失败"):
+                VIP.sha256_of(self.work / "fixture")
+
+        with mock.patch.object(VIP.subprocess, "Popen", side_effect=OSError("missing command")):
+            self.assertEqual(VIP.run(["missing"]), (127, "无法执行 missing: missing command"))
+        with self.assertRaisesRegex(VIP.NoFixture, "不认识的 fixture"):
+            VIP.build_user_dmg(self.work, "unknown-fixture", fixture="unknown")
+
+    def test_curl_route_refuses_failed_download_before_unpacking(self):
+        with mock.patch.object(VIP, "run", side_effect=[(0, "zipbed"), (1, "curl unavailable")]):
+            ok, detail = VIP.check_curl_route(self.work)
+        self.assertFalse(ok)
+        self.assertIn("curl 取包失败", detail)
+
+    def test_helper_route_has_installation_budget(self):
+        method = type(self).test_helper_route_skips_without_locale_before_fixture
+        self.assertEqual(method._sf_timeout, 270.0)  # discipline-ok(R5): 240秒DMG路线工具预算后必须留30秒结果收尾余量。
+
+    @runner.test_timeout(270.0)
     def test_helper_route_skips_without_locale_before_fixture(self):
         with mock.patch.object(VIP, "user_lang", return_value=None), \
                 mock.patch.object(VIP, "run_helper", side_effect=AssertionError("helper ran")):
@@ -260,6 +313,48 @@ class TestRoutesInProcess(RouteCase):
                                                  smoke_runner=lambda _app: (0, {}))
         self.assertFalse(ok)
         self.assertIn("外观", detail)
+
+    def test_轻量DMG成功卸载后不重复卸载可写卷(self):
+        with mock.patch.object(VIP, "run", wraps=VIP.run) as runner:
+            VIP.build_user_dmg(self.work, "single-detach", fixture="light")
+        writable_detaches = [
+            call for call in runner.call_args_list
+            if call.args[0][:3] == ["/usr/bin/hdiutil", "detach", "-force"]
+            and str(call.args[0][-1]).endswith("rw-mount")
+        ]
+        self.assertEqual(len(writable_detaches), 1,
+                         "可写卷正常卸载后 finally 不应再发起第二次 detach")
+
+    def _assert_writable_dmg_failure(self, tag, replies, expected):
+        """用最小 hdiutil 返回序列覆盖可写 FinderInfo 中间镜像的拒绝路径。"""
+        launcher = self.work / (tag + ".command")
+        launcher.write_text(
+            '#!/bin/sh\nOFFICIAL_CERT_SHA1="BF4480229378EEAF31022C6E377200F149F87D20"\n',
+            encoding="utf-8")
+        launcher.chmod(0o755)
+        source = self.work / (tag + ".app")
+        source.mkdir()
+        with mock.patch.object(VIP, "light_signed_app", return_value=(source, "pin")), \
+                mock.patch.object(VIP, "launcher_script", return_value=launcher), \
+                mock.patch.object(VIP.AIC, "apply_icon"), \
+                mock.patch.object(VIP.AIC, "hide_extension"), \
+                mock.patch.object(VIP, "run", side_effect=replies):
+            with self.assertRaisesRegex(VIP.NoFixture, expected):
+                VIP.build_user_dmg(self.work, tag, fixture="light")
+
+    def test_轻量DMG可写镜像创建挂载卸载和转换失败都会拒绝(self):
+        cases = (
+            ("rw-create-failure", [(0, "copied"), (1, "create failed")], "造可写 DMG 失败"),
+            ("rw-attach-failure", [(0, "copied"), (0, "created"), (1, "attach failed")],
+             "挂载可写 DMG 失败"),
+            ("rw-detach-failure", [(0, "copied"), (0, "created"), (0, "attached"),
+                                   (1, "detach failed"), (0, "cleaned")], "卸载可写 DMG 失败"),
+            ("rw-convert-failure", [(0, "copied"), (0, "created"), (0, "attached"),
+                                    (0, "detached"), (1, "convert failed")], "压缩最终 DMG 失败"),
+        )
+        for tag, replies, expected in cases:
+            with self.subTest(tag=tag):
+                self._assert_writable_dmg_failure(tag, replies, expected)
 
     def test_已准备候选DMG必须经挂载后结构外观安装与启动复验(self):
         image, _ = VIP.build_user_dmg(self.work, "prepared", fixture="light")

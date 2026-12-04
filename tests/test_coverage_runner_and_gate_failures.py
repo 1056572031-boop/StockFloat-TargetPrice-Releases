@@ -98,6 +98,76 @@ class FeedbackUserDataProtection(SFCase):
                     snapshot_user_data()
 
 
+class PerCaseTimeout(SFCase):
+    def test_default_timeout_is_preserved_without_a_marker(self):
+        case = unittest.FunctionTestCase(lambda: None)
+        self.assertEqual(runner.timeout_for(case, 60.0), 60.0)
+
+    def test_explicit_method_timeout_overrides_only_that_case(self):
+        class LongCase(SFCase):
+            @runner.test_timeout(180.0)
+            def test_real_install_mutations(self):
+                pass
+
+        case = LongCase("test_real_install_mutations")
+        self.assertEqual(runner.timeout_for(case, 60.0), 180.0)
+
+    def test_real_install_mutation_entries_have_the_bounded_budget(self):
+        from tests.test_gate_clean_machine import CleanMachineStillTellsTheTruth
+
+        for name in ("test_s6_uses_explicit_available_utf8_locale",
+                     "test_s6_rejects_preflight_failure_for_wrong_package",
+                     "test_缺真产物时自检档一条都不许落"):
+            with self.subTest(name=name):
+                self.assertEqual(runner.timeout_for(CleanMachineStillTellsTheTruth(name), 60.0),
+                                 180.0)
+
+    def test_global_timeout_disable_overrides_marked_case(self):
+        class LongCase(SFCase):
+            @runner.test_timeout(180.0)
+            def test_real_install_mutations(self):
+                pass
+
+        self.assertEqual(runner.timeout_for(LongCase("test_real_install_mutations"), 0.0), 0.0)
+
+    def test_result_programs_the_explicit_timeout_for_marked_case(self):
+        class LongCase(SFCase):
+            @runner.test_timeout(180.0)
+            def test_real_install_mutations(self):
+                pass
+
+        case = LongCase("test_real_install_mutations")
+        result = runner._Result(io.StringIO(), True, 0, sf_timeout=60.0)  # discipline-ok(R5): 直接验证 runner 的实际 timeout 安装接线。
+        with mock.patch.object(runner.faulthandler, "dump_traceback_later") as schedule:
+            result.startTest(case)
+            result.stopTest(case)
+        schedule.assert_called_once_with(180.0, exit=True)
+
+    def test_result_keeps_timeout_disabled_when_global_switch_is_zero(self):
+        class LongCase(SFCase):
+            @runner.test_timeout(180.0)
+            def test_real_install_mutations(self):
+                pass
+
+        result = runner._Result(io.StringIO(), True, 0, sf_timeout=0.0)  # discipline-ok(R5): 直接验证全局关闭时 runner 不安装任何局部定时器。
+        with mock.patch.object(runner.faulthandler, "dump_traceback_later") as schedule, \
+                mock.patch.object(runner.faulthandler, "cancel_dump_traceback_later") as cancel:
+            case = LongCase("test_real_install_mutations")
+            result.startTest(case)
+            result.stopTest(case)
+        schedule.assert_not_called()
+        cancel.assert_not_called()
+
+    def test_non_finite_method_timeout_is_rejected(self):
+        for value in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                runner.test_timeout(value)
+
+    def test_non_positive_method_timeout_is_rejected(self):
+        with self.assertRaises(ValueError):
+            runner.test_timeout(0)
+
+
 class RunnerExecutionContracts(SFCase):
     def run_suite(self, functions, *, rerun=True, random_order=False,
                   snapshots=None, ui_violation=False, modules=None):
@@ -106,8 +176,11 @@ class RunnerExecutionContracts(SFCase):
         loader = mock.Mock()
         loader.discover.return_value = suite
         loader.loadTestsFromNames.return_value = suite
+        # 嵌套跑 runner.main 时必须清掉车道输出：本用例在车道里运行时会继承外层的
+        # SF_LANE_RESULT_OUT，不清就会用这里的假结果覆盖真车道结果（2026-11-30 三轮实测）。
         env = {"SF_TEST_TIMEOUT": "0", "SF_RANDOM_ORDER": "1" if random_order else "0",
-               "SF_RANDOM_SEED": "123456", "SF_RERUN_FAILED": "1" if rerun else "0"}
+               "SF_RANDOM_SEED": "123456", "SF_RERUN_FAILED": "1" if rerun else "0",
+               "SF_LANE_RESULT_OUT": "", "SF_TEST_DURATIONS_OUT": ""}
         snapshots = snapshots or [{}, {}]
         with mock.patch.dict(os.environ, env), \
              mock.patch.object(sys, "path", list(sys.path)), \
@@ -250,7 +323,8 @@ class RunnerExecutionContracts(SFCase):
         sample = Sample()
         loader = mock.Mock()
         loader.discover.return_value = unittest.TestSuite([unittest.TestSuite([sample])])
-        with mock.patch.dict(os.environ, {"SF_TEST_TIMEOUT": "0", "SF_RERUN_FAILED": "1", "SF_RANDOM_ORDER": "0"}), \
+        with mock.patch.dict(os.environ, {"SF_TEST_TIMEOUT": "0", "SF_RERUN_FAILED": "1", "SF_RANDOM_ORDER": "0",
+                                             "SF_LANE_RESULT_OUT": "", "SF_TEST_DURATIONS_OUT": ""}), \
                 mock.patch.object(sys, "path", list(sys.path)), \
                 mock.patch.object(runner, "install_ui_dialog_guard"), \
                 mock.patch.object(runner, "_preimport_project_modules"), \
@@ -281,7 +355,8 @@ class RunnerExecutionContracts(SFCase):
 
                 loader = mock.Mock()
                 loader.discover.return_value = unittest.TestSuite([unittest.TestSuite([Sample()])])
-                with mock.patch.dict(os.environ, {"SF_TEST_TIMEOUT": "0", "SF_RERUN_FAILED": "1", "SF_RANDOM_ORDER": "0"}), \
+                with mock.patch.dict(os.environ, {"SF_TEST_TIMEOUT": "0", "SF_RERUN_FAILED": "1", "SF_RANDOM_ORDER": "0",
+                                             "SF_LANE_RESULT_OUT": "", "SF_TEST_DURATIONS_OUT": ""}), \
                         mock.patch.object(sys, "path", list(sys.path)), \
                         mock.patch.object(runner, "install_ui_dialog_guard"), \
                         mock.patch.object(runner, "_preimport_project_modules"), \

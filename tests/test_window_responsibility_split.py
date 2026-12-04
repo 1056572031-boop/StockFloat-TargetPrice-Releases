@@ -250,7 +250,7 @@ class UpdateFlowPortTests(SFCase):
         controls.queue(("update", None))
         target.queue_update_message.assert_called_once_with(("update", None))
         controls.show_message("title", "body")
-        target.show_update_message.assert_called_once_with("title", "body")
+        _peek(target, "_show_update_message").assert_called_once_with("title", "body")
         controls.show_checking()
         target.show_checking_dialog.assert_called_once_with()
         controls.install(update, "archive")
@@ -415,7 +415,7 @@ class UpdateFlowPortTests(SFCase):
                         break
                     callbacks.pop(0)()
             self.assertFalse(callbacks, "busy cache retries must eventually stop")
-            owner.show_update_message.assert_called()
+            _peek(owner, "_show_update_message").assert_called()
 
     def test_new_manual_check_resets_exhausted_retry_budget(self):
         import stock_float_window as window_module
@@ -584,7 +584,7 @@ class UpdateFlowPortTests(SFCase):
             token = port.flow.download_token
             port.show_download_progress()
             port.flow.on_download_finished(update, None, sf_update.UpdateFatal("disk"), token)
-            owner.show_update_message.assert_called()
+            _peek(owner, "_show_update_message").assert_called()
 
     def test_legacy_completion_keeps_unrelated_update_prompt_open(self):
         import stock_float_window as window_module
@@ -644,7 +644,7 @@ class UpdateFlowPortTests(SFCase):
                     port.schedule_manifest_retry()
                     callbacks.pop(0)()
             self.assertEqual(len(callbacks), 0)
-            owner.show_update_message.assert_not_called()
+            _peek(owner, "_show_update_message").assert_not_called()
 
     def test_close_update_flow_forwards_to_lifecycle_closer(self):
         import stock_float_window as window_module
@@ -821,7 +821,7 @@ class UpdateFlowPortTests(SFCase):
             port.cancel_download(update, token=token)
             controller.cancel_download.assert_called_once_with(update, token=token)
             port.show_update_message("title", "body")
-            target.show_update_message.assert_called_once_with("title", "body")
+            _peek(target, "_show_update_message").assert_called_once_with("title", "body")
             port.install_update(update, "archive")
             target.install_update.assert_called_once_with(update, "archive")
             port.finish_update_check(True)

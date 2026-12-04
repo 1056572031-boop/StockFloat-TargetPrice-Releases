@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -69,6 +70,7 @@ class _Internals(tuple):
             win._maybe_cache_first_screen,  # discipline-ok(R5): 被测对象本身（主线程那一手）
             win._seed_first_screen,         # discipline-ok(R5): 被测对象本身（冷启动那一手）
             win._minute_loop,               # discipline-ok(R5): 被测对象本身（调度循环）
+            win._minute_retry_backoff_streak,  # discipline-ok(R5): F16运行态诊断没有公开窗口属性
         ))
 
     busy = property(lambda s: s[0])
@@ -77,6 +79,11 @@ class _Internals(tuple):
     maybe_cache = property(lambda s: s[3])
     seed_first_screen = property(lambda s: s[4])
     minute_loop = property(lambda s: s[5])
+    retry_backoff_streak = property(lambda s: s[6])
+
+
+INTRADAY_BACKOFF_START = 3
+INTRADAY_BACKOFF_RESET = 0
 
 
 def _set_base_interval(win, seconds):
@@ -97,6 +104,16 @@ def _hold_until_told(lock, held, release, hold_sec=10.0):
         release.wait(hold_sec)
     finally:
         lock.release()
+
+
+def _wire(host, **members):
+    for key, value in members.items():
+        setattr(host, key, value)
+    return host
+
+
+def _peek(host, name):
+    return getattr(host, name)
 
 
 class _Host(SFCase):
@@ -285,6 +302,30 @@ class _VirtualClock:
 class RetryWindowNeverSlower(_Host):
     """F3：失败后的重试节奏只许比常规更快，不许更慢。"""
 
+    def test_preopen_empty_minute_is_not_a_failure(self):
+        self.win._minute_fail = 0  # discipline-ok(R5): 真窗口夹具验证F14主窗薄委托。
+        with patch.object(m, "fetch_minute", return_value=[]), \
+             patch.object(m, "minute_auction_waiting", return_value=True), \
+             patch.object(self.win, "_is_trading_time", return_value=True):
+            self.assertTrue(self.I.fetch_minute())
+        self.assertEqual(self.win._minute_fail, 0)  # discipline-ok(R5): 竞价期空分时不得记失败。
+
+    def test_window_quote_staleness_refreshes_display_only_state(self):
+        now = datetime(2026, 10, 15, 10, 0, tzinfo=timezone(timedelta(hours=8)))
+        quote = sf_quote.QuoteData({"code": self.win.code, "price": "101"}, "20261015095759")
+        self.win.quote = quote
+        self.win._need_redraw = False  # discipline-ok(R5): 验证真实薄委托会请求重绘。
+        with patch.object(m, "_beijing_now", return_value=now):
+            self.win._refresh_quote_staleness()  # discipline-ok(R5): 被测对象就是F13主窗薄委托。
+        self.assertTrue(self.win._quote_stale)  # discipline-ok(R5): 展示状态必须进入控制器代理。
+        self.assertTrue(self.win._need_redraw)  # discipline-ok(R5): 过期状态变化必须重绘。
+
+    def test_switching_stock_clears_quote_staleness_display_state(self):
+        _wire(self.win, _quote_stale=True, _quote_clock_skew_sec=6.0)
+        self.assertTrue(self.win._apply_stock_now("sz000001"))  # discipline-ok(R5): 真切股路径。
+        self.assertFalse(self.win._quote_stale)  # discipline-ok(R5): 新股票不能继承上一只的过期提示。
+        self.assertEqual(self.win._quote_clock_skew_sec, 0.0)  # discipline-ok(R5): 偏差诊断必须与提示同步复位。
+
     def _drive(self, base_interval, results, max_fetches=12):
         clk = _VirtualClock()
 
@@ -313,16 +354,22 @@ class RetryWindowNeverSlower(_Host):
                 self.win.running = False
         return [round(b - a, 3) for a, b in zip(clk.fetches, clk.fetches[1:])]
 
-    def test_expanded_state_failure_keeps_the_normal_cadence(self):
-        """展开态常规 1s：失败后仍按 1s 拉，不许被"快速重试"拖到 2.5s。
+    def test_expanded_state_exhausted_retry_window_uses_exponential_backoff(self):
+        """展开态失败窗口耗尽后也必须降为 2/4/8/16/30 秒退避。
 
-        这一条就是本轮那处倒挂的判据：改回固定 2.5s 之后这里的节奏被放慢 2.5 倍，
-        而展开态正是用户唯一看得见分时图、看得见"重试中"那一档。
+        展开图的常规周期是 1 秒，但这只适用于正常请求和有限的快速重试窗口；
+        若持续失败仍保持 1 秒，就会在断网时无上限地产生连接尝试。
         """
-        deltas = self._drive(1.0, [False] * 8)
-        self.assertGreaterEqual(len(deltas), 7, "拉取次数不够，夹具失效")
-        self.assertTrue(all(abs(d - 1.0) < 1e-6 for d in deltas),
-                        "展开态失败期的实际节奏=%s，常规周期是 1.0s" % deltas)
+        deltas = self._drive(1.0, [False] * 10)
+        self.assertEqual(deltas, [1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 4.0, 8.0, 16.0, 30.0],
+                         "展开态应先完成有限的快速重试窗口，再进入日内指数退避，实测=%s" % deltas)
+
+    def test_minimized_expanded_retry_never_runs_faster_than_two_seconds(self):
+        """缩至 Dock 后，展开态快速窗口和首级退避都必须服从 2 秒后台下限。"""
+        self.win._minimized = True  # discipline-ok(R5): 该性能门控没有公开测试入口。
+        deltas = self._drive(1.0, [False] * 10)
+        self.assertEqual(deltas, [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 4.0, 8.0, 16.0, 30.0],
+                         "最小化状态不得以展开态重试绕过 2 秒后台下限，实测=%s" % deltas)
 
     def test_collapsed_state_failure_retries_faster_than_its_base(self):
         """收起态常规 30s：快速重试必须真的快。
@@ -347,6 +394,112 @@ class RetryWindowNeverSlower(_Host):
             self.assertLessEqual(deltas[1], base + 1e-6,
                                  "常规 %.1fs 时失败期出现 %.1fs，比常规还慢"
                                  % (base, deltas[1]))
+
+    def test_exhausted_intraday_retry_window_uses_exponential_backoff(self):
+        deltas = self._drive(30.0, [False] * 10)
+        self.assertEqual(deltas[-5:], [2.0, 4.0, 8.0, 16.0, 30.0])
+
+    def test_switching_code_clears_intraday_backoff_diagnostics(self):
+        _wire(self.win, _minute_retry_backoff_streak=INTRADAY_BACKOFF_START)
+        self.win.code = "sz000001"
+        deltas = self._drive(30.0, [True], max_fetches=1)
+        self.assertEqual(deltas, [])
+        self.assertEqual(self.I.retry_backoff_streak, INTRADAY_BACKOFF_RESET)
+
+    def test_switching_code_during_loop_clears_intraday_backoff_diagnostics(self):
+        _wire(self.win, _minute_retry_backoff_streak=INTRADAY_BACKOFF_START)
+        clk = _VirtualClock()
+        switched = False
+
+        def fetch_then_switch():
+            nonlocal switched
+            if not switched:
+                switched = True
+                self.win.code = "sz000001"
+                return False
+            clk.stopped = True
+            return True
+
+        _set_base_interval(self.win, 30.0)
+        with patch.object(m.time, "monotonic", side_effect=lambda: clk.monotonic()), \
+             patch.object(m, "seconds_to_session_change", return_value=0.0), \
+             patch.object(self.win, "_is_trading_time", return_value=True), \
+             patch.object(self.win, "_take_force", lambda name: False), \
+             patch.object(self.win, "_fetch_minute", side_effect=fetch_then_switch), \
+             patch.object(self.win, "_sleep", side_effect=lambda sec: clk.sleep(sec)):
+            self.win.running = True
+            try:
+                self.I.minute_loop()
+            finally:
+                self.win.running = False
+        self.assertTrue(switched)
+        self.assertEqual(self.I.retry_backoff_streak, INTRADAY_BACKOFF_RESET)
+
+    def test_off_market_loop_clears_intraday_backoff_diagnostics(self):
+        _wire(self.win, _minute_retry_backoff_streak=INTRADAY_BACKOFF_START)
+        clk = _VirtualClock()
+        with patch.object(m.time, "monotonic", side_effect=lambda: clk.monotonic()), \
+             patch.object(m, "seconds_to_session_change", return_value=0.0), \
+             patch.object(self.win, "_is_trading_time", return_value=False), \
+             patch.object(self.win, "_take_force", lambda name: False), \
+             patch.object(self.win, "_fetch_minute", side_effect=lambda: setattr(clk, "stopped", True) or True), \
+             patch.object(self.win, "_sleep", side_effect=lambda s: clk.sleep(s)):
+            self.win.running = True
+            try:
+                self.I.minute_loop()
+            finally:
+                self.win.running = False
+        self.assertEqual(self.I.retry_backoff_streak, INTRADAY_BACKOFF_RESET)
+
+    def test_off_market_loop_clears_the_real_retry_window(self):
+        _wire(self.win,
+              _minute_retry_backoff_streak=INTRADAY_BACKOFF_START,
+              _minute_retry_left=1,
+              _minute_retry_hot=True)
+        clk = _VirtualClock()
+        with patch.object(m.time, "monotonic", side_effect=lambda: clk.monotonic()), \
+             patch.object(m, "seconds_to_session_change", return_value=0.0), \
+             patch.object(self.win, "_is_trading_time", return_value=False), \
+             patch.object(self.win, "_take_force", lambda name: False), \
+             patch.object(self.win, "_fetch_minute", side_effect=lambda: setattr(clk, "stopped", True) or False), \
+             patch.object(self.win, "_sleep", side_effect=lambda s: clk.sleep(s)):
+            self.win.running = True
+            try:
+                self.I.minute_loop()
+            finally:
+                self.win.running = False
+        self.assertEqual(_peek(self.win, "_minute_retry_left"), 0)
+        self.assertFalse(_peek(self.win, "_minute_retry_hot"))
+
+    def test_new_trading_session_restarts_the_quick_retry_window(self):
+        clk = _VirtualClock()
+        fetched = []
+
+        def trading():
+            return not (1002.0 <= clk.t < 1015.0)
+
+        def fetch():
+            fetched.append((clk.t, trading()))
+            _wire(self.win, _minute_fail=_peek(self.win, "_minute_fail") + 1)
+            if len(fetched) >= 30:
+                clk.stopped = True
+            return False
+
+        _set_base_interval(self.win, 30.0)
+        with patch.object(m.time, "monotonic", side_effect=lambda: clk.monotonic()), \
+             patch.object(m, "seconds_to_session_change", return_value=0.0), \
+             patch.object(self.win, "_is_trading_time", side_effect=trading), \
+             patch.object(self.win, "_take_force", lambda name: False), \
+             patch.object(self.win, "_fetch_minute", side_effect=fetch), \
+             patch.object(self.win, "_sleep", side_effect=lambda s: clk.sleep(s)):
+            self.win.running = True
+            try:
+                self.I.minute_loop()
+            finally:
+                self.win.running = False
+        reopened = next(index for index in range(1, len(fetched))
+                        if fetched[index - 1][1] is False and fetched[index][1] is True)
+        self.assertAlmostEqual(fetched[reopened + 1][0] - fetched[reopened][0], 2.5)
 
     def test_success_returns_to_the_normal_cadence(self):
         """恢复即回常规周期，不留在高频档空转。"""

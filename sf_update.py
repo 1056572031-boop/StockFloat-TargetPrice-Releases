@@ -30,7 +30,8 @@ from sf_http import (ResponseCancelledError, ResponseDeadlineError, ResponsePoli
 from sf_update_cache import (UpdateCache, UpdateCacheBusyError, UpdateCacheError,
                              UpdateCacheSpaceError)
 from sf_constants import (APP_DISPLAY_NAME, APP_VERSION,
-                          BUNDLE_ID, STAGING_PRUNE_GRACE_SEC, UPDATE_ARCHIVE_MAX_BYTES,
+                          BUNDLE_ID, STAGING_PRUNE_GRACE_SEC,
+                          STAGING_HELPER_GRACE_SEC, UPDATE_ARCHIVE_MAX_BYTES,
                           UPDATE_MANIFEST_ATTEMPTS, UPDATE_MANIFEST_MAX_BYTES,
                           UPDATE_MANIFEST_TIMEOUT_SEC, UPDATE_MANIFEST_URL,
                           UPDATE_PUBLIC_KEY_B64, UPDATE_SIGNING_CERT_SHA1,
@@ -866,21 +867,26 @@ def peek_install_result():
 
 
 
-def residue_reason(name, mtime_age_sec, installed_version, grace_sec=STAGING_PRUNE_GRACE_SEC):
+_HELPER_COPY_RE = re.compile(r"update_helper-(\d{19})\.sh\Z", re.ASCII)
+_HANDOFF_ACK_RE = re.compile(
+    r"handoff-[0-9a-f]{32}\.ack\.json\Z", re.ASCII)
+
+
+def residue_reason(name, mtime_age_sec, installed_version,
+                   grace_sec=STAGING_PRUNE_GRACE_SEC, now=None):
     """这个文件名是不是**可以挪走**的更新残留；不是就返回 None。
 
-    只认这五种有明确来源的形状，认不出的一个都不碰：
-      · `*.zip.part`          现行分片下载的中转件
-      · `*.part-<pid>-<ns>`   老命名的分片件（本机实测躺在 updates/ 里的那一份）
-      · `*.zip.resume.json`   断点续传状态
-      · `*.json.tmp-<pid>-<ns>`  写状态时的临时件
-      · `Skyrocket-<旧版>.zip` / `StockFloatTargetPrice-*.zip`
-                            **版本段不等于当前装机版本**的完整包（当前那一份留着，
-                            那是"装失败还能手动重装"的唯一凭据）
-    `update_helper-*.sh` 与 `update-result.json` **不在名单里**：前者可能正被 /bin/sh
-    逐行读取，后者是用户下次启动该看到的那一次提示。
-    每条都还要过 `grace_sec` 这一关 —— 时间不够的一律当作"正在写"。
+    只认这五种有明确来源的形状，认不出的一个都不碰；助手副本和交接回执另按一周
+    生命周期处理。助手副本的年龄来自文件名中的 19 位纳秒时间，回执的年龄来自 mtime。
+    新形状只有清理器传入 ``now`` 时才启用，避免无时间基准的旧调用误认文件。
     """
+    if now is not None:
+        helper_match = _HELPER_COPY_RE.fullmatch(name)
+        if helper_match:
+            helper_age = now - int(helper_match.group(1)) / 1_000_000_000
+            return "old-helper" if helper_age >= STAGING_HELPER_GRACE_SEC else None
+        if _HANDOFF_ACK_RE.fullmatch(name):
+            return "old-handoff-ack" if mtime_age_sec >= STAGING_HELPER_GRACE_SEC else None
     if mtime_age_sec < grace_sec:
         return None
     # Sequenced cache artifacts are owned and retired by UpdateCache, not the
@@ -940,7 +946,7 @@ def prune_staging_residue(installed_version=None, grace_sec=STAGING_PRUNE_GRACE_
                         continue
                     reason = "orphan-unpack"
                 elif entry.is_file():
-                    reason = residue_reason(entry.name, age, version, grace_sec)
+                    reason = residue_reason(entry.name, age, version, grace_sec, now=now)
                 else:
                     continue
                 if reason is None:

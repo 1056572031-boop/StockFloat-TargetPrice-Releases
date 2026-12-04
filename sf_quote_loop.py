@@ -77,6 +77,17 @@ def ui_top_poll_interval_ms(minimized, trading):
     return 10000 if minimized else 250
 
 
+def intraday_minute_retry_interval(fail_streak, retry_base=2.0, retry_cap=30.0):
+    """交易时段分时请求失败后的退避：2、4、8、16 秒，最多 30 秒。"""
+    try:
+        streak = int(fail_streak)
+    except (TypeError, ValueError):
+        return 0.0
+    if streak <= 0:
+        return 0.0
+    return min(retry_cap, retry_base * (2 ** (streak - 1)))
+
+
 def off_market_retry_interval(base, fail_streak, retry_base=OFF_MARKET_RETRY_BASE_SEC,
                               retry_cap=OFF_MARKET_RETRY_CAP_SEC):
     """收盘后的轮询间隔（纯函数）：上一次成功沿用 base，连续失败则按 5、10、20…封顶 60 秒重试。

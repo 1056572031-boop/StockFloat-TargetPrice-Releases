@@ -12,9 +12,11 @@ from __future__ import annotations
 import contextlib
 import copy
 import importlib.util
+import io
 import json
 import os
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -24,9 +26,10 @@ from unittest import mock
 
 from tests._base import SFCase
 from tools import public_release
-
-# release coverage tests intentionally exercise private fail-closed helpers
 from tools import publish_update_release as publisher
+from tools import release_readback
+from tools import desktop_folder_sync
+from tools import ota_protocol
 from tools import quality_evidence
 from tools import release_anchor
 from tools import release_resume
@@ -531,9 +534,9 @@ class AdditionalCoverageBoundaries(SFCase):
         with tempfile.TemporaryDirectory(prefix="sf-state-binding-") as directory:
             root = Path(directory).resolve()
             path = root / "state.json"
-            snapshot = {"head": HEAD}
-            source = {"version": VERSION}
-            anchor = {"anchor_id": "REL-0123456789ab", "source_identity": source}
+            snapshot = {"head": HEAD, "gate_fingerprint": "fixture-fingerprint", "gate_input_count": 0}
+            source = {"version": VERSION, "head": HEAD, "fingerprint": "fixture-fingerprint", "files": []}
+            anchor = {"anchor_id": "REL-0123456789ab", "version": VERSION, "source_identity": source}
             candidate = {"candidate_generation": 1, "artifacts": {}}
             state = {"version": VERSION, "stage": "candidate_ready", "generation": 2,
                      "source": snapshot, "anchor_id": anchor["anchor_id"],
@@ -562,7 +565,7 @@ class AdditionalCoverageBoundaries(SFCase):
                 anchor_loader.return_value = anchor
                 for replacement, message in (
                         ({"candidate_identity": None}, "identity"),
-                        ({"candidate_identity": {"candidate_digest": "wrong"}}, "摘要"),
+                        ({"candidate_identity": dict(state["candidate_identity"], candidate_digest="wrong")}, "摘要"),
                         ({"artifacts": {"extra": {}}}, "产物"),
                         ({"anchor_id": "different"}, "anchor")):
                     loaded.return_value = dict(state, **replacement)
@@ -989,13 +992,29 @@ class AdditionalCoverageBoundaries(SFCase):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 audit.main(["--iterations", "0"])
 
+    @staticmethod
+    def _fake_symbol_check(scanner):
+        """按扫描结果判定、但绝不 import 真框架的 check_symbols 替身。"""
+        def fake(root):
+            pairs = scanner.scan_pyobjc_symbols(root)
+            bad = ["%s 没有 %s" % (module, name) for module, name in pairs if "not_a_symbol" in name]
+            if not pairs:
+                bad.append("一处 pyobjc 符号引用都没扫到")
+            return bad, len(pairs)
+        return fake
+
     def test_signature_gate_selftest_distinguishes_caught_and_missed_mutation(self):
         from tools import pyobjc_sig_check as scanner
         import io
         product = {"real": {"fixture#s:": "BOOL"}, "auth": {"fixture#s:": "BOOL"}, "notes": []}
         planted = {"real": {**product["real"], "__planted__#reopen:": "int"},
                    "auth": {**product["auth"], "__planted__#reopen:": "BOOL"}, "notes": []}
-        with mock.patch.dict(sys.modules, {"Foundation": SimpleNamespace(NSObject=object, NSString=str)}):
+        # check_symbols 会真 import 全仓用到的 pyobjc 框架（CoreMedia 等会注册原生签名）。
+        # 在 patch.dict(sys.modules) 里导入，退出时它们被移出 sys.modules，后续用例再导入
+        # 就撞 "already have registration"，同车道的 face_guard/stretch 用例连锁失败
+        # （2026-11-30 车道顺序复现、二分定位）。本用例只判 collect 结果，符号层用替身。
+        with mock.patch.dict(sys.modules, {"Foundation": SimpleNamespace(NSObject=object, NSString=str)}), \
+                mock.patch.object(scanner, "check_symbols", side_effect=self._fake_symbol_check(scanner)):
             for payload, expected in ((planted, 0), (product, 1),
                                       ({"real": {"__planted__#reopen:": "BOOL"},
                                         "auth": {"__planted__#reopen:": "BOOL"}}, 1)):
@@ -1517,3 +1536,619 @@ class AdditionalCoverageBoundaries(SFCase):
             proc = [SimpleNamespace(returncode=0, stdout="started"), SimpleNamespace(returncode=0, stdout="command")]
             with mock.patch.object(release_session.subprocess, "run", side_effect=proc):
                 self.assertEqual(release_session.helper_process_snapshot(1), {"started_at": "started", "command": "command"})
+
+
+class Task5ProbeBoundaryCoverage(SFCase):
+    """Pure probe/report boundaries; native and device execution stays receipt-only."""
+
+    def test_probe_statistics_and_argument_parsers_keep_empty_and_invalid_inputs_explicit(self):
+        from tools import coldstart_bench as cold
+        from tools import input_latency_probe as latency
+        import io
+
+        self.assertEqual(cold._dedup([(1, 2), (1, 2), [3, 4], [3, 4]]), [[1, 2], [1, 2], [3, 4]])  # discipline-ok(R5): probe cold-start deduplication boundary
+        self.assertEqual(cold._stat([]), {})  # discipline-ok(R5): probe empty benchmark statistics
+        self.assertEqual(cold._stat([3, 1, 2]), {"min": 1, "mean": 2.0, "p95": 3, "max": 3})  # discipline-ok(R5): probe deterministic benchmark statistics
+        self.assertEqual(latency._pct([4, 1, 3, 2], 0.5), 2)  # discipline-ok(R5): probe pure latency percentile calculation
+        self.assertEqual(latency.child_args(["--scenarios", "drag,resize", "--mode", "off", "--no-native"]).native, False)
+        with self.assertRaises(SystemExit):
+            latency.child_args(["--mode", "invalid"])
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            latency.brief({"mode": "off", "native": False, "trading_clock": False,
+                           "stubbed": ["glass"], "window": {"w": 1, "h": 2},
+                           "target_step_ms": 8, "screen_refresh_hint": "60Hz",
+                           "scenarios": {"drag": {"error": "timeout"}}})
+        self.assertIn("timeout", output.getvalue())
+
+    def test_coldstart_compare_reports_missing_numeric_fields_without_fabricating_metrics(self):
+        from tools import coldstart_bench as cold
+        import io
+        with tempfile.TemporaryDirectory(prefix="sf-task5-cold-compare-") as directory:
+            root = Path(directory)
+            before = root / "before.json"
+            after = root / "after.json"
+            payload = {"label": "fixture", "runs": [{"wall": 10, "first_ink": 0.5, "odd_sizes": []}]}
+            before.write_text(json.dumps(payload), encoding="utf-8")
+            after.write_text(json.dumps({**payload, "label": "after"}), encoding="utf-8")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(cold._compare(str(before), str(after)), 0)  # discipline-ok(R5): probe cold-start comparison's missing-field handling
+            text = output.getvalue()
+            self.assertIn("before / after", text)
+            self.assertIn("首帧非透明占比", text)
+
+    def test_fullscreen_analysis_classifies_missing_rows_runs_moves_and_pre_drag_return(self):
+        from tools import fullscreen_state_probe as fs
+
+        rows = [
+            {"t": 0, "phase": "setup", "ws_main": (10, 20, 100, 100), "ws_glass": (10, 20, 100, 100), "main_on": True, "glass_on": True, "glass_on_top": False, "qt": (10, 20, 100, 100)},
+            {"t": 100, "phase": "drag", "ws_main": (30, 20, 100, 100), "ws_glass": None, "main_on": True, "glass_on": False, "glass_on_top": True, "qt": (30, 20, 100, 100)},
+            {"t": 700, "phase": "after", "ws_main": (10, 20, 100, 100), "ws_glass": (10, 20, 100, 100), "main_on": True, "glass_on": True, "glass_on_top": False, "qt": (10, 20, 100, 100)},
+            {"t": 1200, "phase": "after", "ws_main": None, "ws_glass": (10, 20, 100, 100), "main_on": False, "glass_on": True, "glass_on_top": False, "qt": None},
+        ]
+        runs = fs._runs(rows, lambda row: row["glass_on_top"])  # discipline-ok(R5): probe fullscreen run segmentation helper
+
+        self.assertEqual(runs[0]["phase"], "drag")
+        self.assertEqual(fs.big_moves(rows, "ws_main", min_px=15)[0]["d_px"], 20)
+        settled = fs.settled_positions(rows, min_s=0.5)
+        self.assertEqual(settled[0]["at"], (30, 20, 100, 100))
+        result = fs.analyze(rows)
+        self.assertEqual(result["rows_missing_main"], 1)
+        self.assertEqual(result["rows_missing_pair"], 2)
+        self.assertIn("qt_moves", result)
+        jump = fs.jump_target_is_pre_drag(rows, 50, 500)
+        self.assertEqual(jump["pre_drag_xy"], [10, 20])
+        self.assertEqual(jump["n_back"], 1)
+        self.assertEqual(fs._lag(rows, 50)["lag_px"], 0)  # discipline-ok(R5): probe fullscreen latency zero baseline
+
+    def test_fullscreen_log_and_pair_fallback_reject_empty_or_ambiguous_inputs(self):
+        from tools import fullscreen_state_probe as fs
+        with tempfile.TemporaryDirectory(prefix="sf-task5-fs-log-") as directory:
+            path = Path(directory) / "debug.log"
+            path.write_text("STARTUP v1 run=abc\n(main=12 glass=13)\n", encoding="utf-8")
+            self.assertEqual(fs.pair_numbers(str(path)), (12, 13))
+            path.write_text("no startup\n", encoding="utf-8")
+            self.assertIsNone(fs.pair_numbers(str(path)))
+            self.assertIsNone(fs.pair_numbers(str(path / "missing")))
+        snap = [(7, "Skyrocket", 0, 0, 10, 10, 3), (5, "Skyrocket", 0, 0, 10, 10, 2)]
+        self.assertEqual(fs.guess_pair(snap, "Skyrocket"), (5, 7))
+        self.assertIsNone(fs.guess_pair(snap[:1], "Skyrocket"))
+
+    def test_face_presence_pure_judges_cover_thresholds_and_empty_geometry(self):
+        from tools import verify_face_presence as face
+        self.assertEqual(face._report(1), "1 张脸 ")  # discipline-ok(R5): probe face report formatting helper
+        self.assertEqual(face._report(2), "2 张脸 → 应触发收起")  # discipline-ok(R5): probe face report threshold text
+        self.assertEqual(face.judge(2, 2), "pass")
+        self.assertEqual(face.judge(1, 2), "fail")
+        self.assertEqual(face.judge_body(2, 2), "pass")
+        self.assertEqual(face.judge_body(1, 2), "fail")
+        self.assertEqual(face._best_margin((0.4, 0.4, 0.2, 0.2), []), None)  # discipline-ok(R5): probe empty face geometry
+        positive_margin = 0
+        self.assertGreater(face._best_margin((0.4, 0.4, 0.2, 0.2), [(0.0, 0.0, 1.0, 1.0)]), positive_margin)  # discipline-ok(R5): probe face geometry margin
+        self.assertEqual(face.judge_edge([(0.5, 2), (0.6, 1)]), "pass")
+        self.assertEqual(face.judge_edge([(0.5, 1)]), "fail")
+        self.assertEqual(face.judge_near([(0.01, 1)]), "pass")
+        self.assertEqual(face.judge_near([(0.3, 1)]), "fail")
+        self.assertEqual(face.judge_lowlight([("dark", 2, 2)]), "pass")
+        self.assertEqual(face.judge_lowlight([("noise", 3, 2)]), "fail")
+        self.assertEqual(face.judge_edge_floor([(160, 2), (20, 1)]), "pass")
+        self.assertEqual(face.judge_edge_floor([(90, 1)]), "fail")
+
+    def test_installer_finderinfo_read_modify_write_preserves_existing_icon_bits(self):
+        from tools import apply_installer_icon as icon
+        class FakeLib:
+            def __init__(self, blob):
+                self.blob = bytearray(blob)
+            def getxattr(self, *_args):
+                buf = _args[2]
+                ctypes.memmove(buf, bytes(self.blob), len(self.blob))
+                return len(self.blob)
+            def setxattr(self, _path, _name, buf, size, *_args):
+                self.blob = bytearray(ctypes.string_at(buf, size))
+                return 0
+        import ctypes
+        original = icon._LIBC  # discipline-ok(R5): preserve private native shim for controlled FinderInfo fixture
+        self.addCleanup(setattr, icon, "_LIBC", original)
+        fake = FakeLib(b"\x00" * 8 + (icon.FLAG_HAS_CUSTOM_ICON).to_bytes(2, "big") + b"\x00" * 22)
+        icon._LIBC = fake  # discipline-ok(R5): inject deterministic native xattr shim without filesystem access
+        path = Path("/tmp/fixture.command")
+        self.assertEqual(icon.finder_flags(path), icon.FLAG_HAS_CUSTOM_ICON)
+        icon.hide_extension(path)
+        expected_hidden_flags = icon.FLAG_HAS_CUSTOM_ICON | icon.FLAG_HIDE_EXTENSION
+        self.assertEqual(icon.finder_flags(path), expected_hidden_flags)
+        self.assertEqual(icon.volume_displayed_name("一键安装.command"), "一键安装")
+        self.assertEqual(icon.volume_displayed_name("README"), "README")
+        with mock.patch.object(icon, "displayed_name", return_value="fixture"):
+            self.assertTrue(icon.extension_hidden(Path("fixture.command")))
+
+    def test_power_and_performance_helpers_reject_unhealthy_workloads_and_empty_pixels(self):
+        from tools import performance_audit as perf
+        from tools import power_profile as power
+        healthy = {"window_visible": True, "first_frame_painted": True, "net": "mock",
+                   "has_quote": True, "minute_points": 1, "poll_fail": 0, "poll_state": 0,
+                   "vary": True, "seconds": 2, "measurement_counts": {"apply_quote": 2, "anim_tick": 10, "paint": 10}}
+        self.assertEqual(power.workload_problems(healthy), [])
+        unhealthy = dict(healthy, first_frame_painted=False)
+        self.assertTrue(power.workload_problems(unhealthy))
+        self.assertIn("Benchmark", power.mock_response("https://qt.gtimg.cn/q=sh600519", 1, False, power.ANCHOR["off"]))
+        with tempfile.TemporaryDirectory(prefix="sf-task5-config-") as directory:
+            source = Path(directory) / "source.json"
+            source.write_text(json.dumps({"code": "sh600519", "x": 1, "secret": True}), encoding="utf-8")
+            target = power.prepare_probe_config(directory, str(source))
+            saved = json.loads(Path(target).read_text())
+            self.assertEqual(saved["code"], "sh600519")
+            self.assertFalse(saved.get("face_guard", True))
+        class EmptyImage:
+            def constBits(self):
+                return None
+        with self.assertRaisesRegex(OSError, "没有可读取"):
+            perf.fingerprint_sha256(EmptyImage(), "empty")
+
+    def test_pyobjc_static_scanner_and_comparison_keep_unregistered_and_mismatched_shapes_red(self):
+        from tools import pyobjc_sig_check as scanner
+        with tempfile.TemporaryDirectory(prefix="sf-task5-pyobjc-") as directory:
+            root = Path(directory)
+            (root / "product.py").write_text(
+                "from Foundation import NSObject\n\nclass Delegate(NSObject):\n    def foo_(self, value):\n        return value\n", encoding="utf-8")
+            found = scanner.scan_objc_classes(root)
+            self.assertEqual(found["product.Delegate"], ["foo:"])
+            self.assertTrue(scanner.completeness_errors(found))
+            pairs = scanner.scan_pyobjc_symbols(root)
+            self.assertIn(("Foundation", "NSObject"), pairs)
+        self.assertTrue(scanner.compare({"real": {"x#s:": ["i"]}, "auth": {"x#s:": ["f"]}}))
+        self.assertTrue(scanner.compare({"real": {}, "auth": {"x#s:": ["f"]}}))
+
+    def test_bottom_gap_cli_rejects_unknown_arguments_without_rendering(self):
+        from tools import verify_bottom_gap_px as oracle
+        errors = io.StringIO()
+        with mock.patch.object(oracle, "main") as render, contextlib.redirect_stderr(errors):
+            self.assertEqual(oracle.cli(["--unexpected"]), 2)
+        render.assert_not_called()
+        self.assertIn("用法", errors.getvalue())
+
+    def test_bottom_gap_cli_runs_selftest_without_rendering(self):
+        from tools import verify_bottom_gap_px as oracle
+        with mock.patch.object(oracle, "self_test", return_value=0) as selftest, \
+                mock.patch.object(oracle, "main") as render:
+            self.assertEqual(oracle.cli(["--self-test"]), 0)
+        selftest.assert_called_once_with()
+        render.assert_not_called()
+
+    def test_bottom_gap_cli_runs_render_entry_when_no_arguments(self):
+        from tools import verify_bottom_gap_px as oracle
+        with mock.patch.object(oracle, "main", return_value=0) as render:
+            self.assertEqual(oracle.cli([]), 0)
+        render.assert_called_once_with()
+
+    def test_bottom_gap_script_entrypoint_runs_selftest_before_importing_rendering_modules(self):
+        script = ROOT / "tools" / "verify_bottom_gap_px.py"
+        saved = {name: sys.modules.pop(name, None)
+                 for name in ("sf_ui_render", "stock_float_window")}
+        try:
+            with mock.patch.object(sys, "argv", [str(script), "--self-test"]):
+                with self.assertRaises(SystemExit) as caught:
+                    runpy.run_path(str(script), run_name="__main__")
+        finally:
+            for name, module in saved.items():
+                if module is not None:
+                    sys.modules[name] = module
+        self.assertEqual(caught.exception.code, 0)
+
+    def test_bottom_gap_selftest_rejects_unknown_arguments(self):
+        script = ROOT / "tools" / "verify_bottom_gap_px.py"
+        result = subprocess.run(
+            [sys.executable, str(script), "--self-test", "--unexpected"],
+            cwd=ROOT, capture_output=True, text=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_native_and_popup_entrypoints_fail_closed_before_touching_windowserver(self):
+        from tools import native_glass_probe as native
+        from tools import popup_material_probe as popup
+        with mock.patch.object(sys, "argv", ["native_glass_probe", "--out", "/tmp/task5-native", "--continuous-control", "hide"]):
+            with self.assertRaises(SystemExit):
+                native.main()
+        with self.assertRaises(ValueError):
+            popup.sample_surface(type("Image", (), {"isNull": lambda self: True})(), 0, 0, 10, 10, 1)
+
+
+class CandidateInstallBoundaryCoverage(SFCase):
+    """Task 3 characterization for candidate/install guards using temporary fixtures only."""
+
+    def test_candidate_tool_rejects_external_side_effects_before_real_commands(self):
+        from tools import verify_candidate_delivery as delivery
+
+        with tempfile.TemporaryDirectory(prefix="sf-task3-candidate-") as directory:
+            root = Path(directory)
+            app = root / "Skyrocket.app"
+            archive = root / "candidate.dmg"
+            out = root / "report.json"
+            old = root / "old.app"
+            exe = app / "Contents" / "MacOS" / "Skyrocket"
+            exe.parent.mkdir(parents=True)
+            exe.write_bytes(b"fixture")
+            (app / "Contents" / "Info.plist").write_bytes(__import__("plistlib").dumps({
+                "CFBundleExecutable": "Skyrocket",
+                "CFBundleIdentifier": "com.skyrocket.app",
+                "CFBundleShortVersionString": "candidate",
+            }))
+            archive.write_bytes(b"not-a-zip")
+            old.mkdir()
+            expected_rejection_exit = 1
+            with mock.patch.object(delivery, "run", side_effect=AssertionError("external command ran")), \
+                    mock.patch.object(delivery.subprocess, "Popen", side_effect=AssertionError("app launched")):
+                self.assertEqual(delivery.verify(app, archive, out, old), expected_rejection_exit)
+            report = json.loads(out.read_text(encoding="utf-8"))
+            self.assertFalse(report["verified"])
+            self.assertIn("--zip", report["error"])
+
+    def test_feature_gate_checks_real_temp_resource_before_bytecode_dispatch(self):
+        from tools import release_feature_check as feature
+
+        with tempfile.TemporaryDirectory(prefix="sf-task3-feature-") as directory:
+            root = Path(directory)
+            app = root / "Candidate.app"
+            checks = root / "checks.txt"
+            resource = app / "Contents" / "Resources" / "helper.sh"
+            resource.parent.mkdir(parents=True)
+            resource.write_text("new marker only\n", encoding="utf-8")
+            checks.write_text(
+                "version 9.9.9\n"
+                "checkfile Contents/Resources/helper.sh::new marker\n"
+                "forbidfile Contents/Resources/helper.sh::old marker\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(feature, "current_version", return_value="9.9.9"), \
+                    mock.patch.object(feature, "newness_problems", return_value=[]), \
+                    mock.patch.object(feature.VD, "main", side_effect=AssertionError("no bytecode checks")):
+                self.assertEqual(feature.main([str(app), "--checks", str(checks)]), 0)
+            resource.write_text("new marker old marker\n", encoding="utf-8")
+            with mock.patch.object(feature, "current_version", return_value="9.9.9"), \
+                    mock.patch.object(feature, "newness_problems", return_value=[]), \
+                    mock.patch.object(feature.VD, "main", side_effect=AssertionError("no bytecode checks")):
+                self.assertEqual(feature.main([str(app), "--checks", str(checks)]), 1)
+
+    def test_bundle_and_const_tools_fail_closed_for_temporary_malformed_artifacts(self):
+        from tools import verify_bundle_consts as consts
+        from tools import verify_dmg_pyz as pyz
+
+        with tempfile.TemporaryDirectory(prefix="sf-task3-bundle-") as directory:
+            root = Path(directory)
+            app = root / "Candidate.app"
+            contents = app / "Contents"
+            (contents / "MacOS").mkdir(parents=True)
+            (contents / "Info.plist").write_bytes(b"not a plist")
+            with self.assertRaises(SystemExit):
+                pyz.read_info_plist(app)
+            with self.assertRaises(SystemExit):
+                consts.bundle_executable(app)
+
+            info = {"CFBundleExecutable": "Candidate"}
+            (contents / "Info.plist").write_bytes(__import__("plistlib").dumps(info))
+            exe = contents / "MacOS" / "Candidate"
+            exe.write_bytes(b"not a pyinstaller archive")
+            with self.assertRaises(__import__("PyInstaller.archive.readers", fromlist=["ArchiveReadError"]).ArchiveReadError):
+                pyz.Bundle(app)
+
+    def test_version_gate_and_smoke_fail_closed_with_temp_home(self):
+        from tools import dist_version_check as version_check
+        from tools import smoke_frozen_app as smoke
+
+        with tempfile.TemporaryDirectory(prefix="sf-task3-smoke-") as directory:
+            root = Path(directory)
+            app = root / "Candidate.app"
+            plist = app / "Contents" / "Info.plist"
+            plist.parent.mkdir(parents=True)
+            fixture_version = VERSION
+            mismatched_version = fixture_version.rsplit(".", 1)[0] + ".8"
+            plist.write_bytes(__import__("plistlib").dumps({"CFBundleShortVersionString": f" {fixture_version} "}))
+            self.assertTrue(version_check.dist_version_ok(app, fixture_version))
+            self.assertEqual(version_check.main([str(app), mismatched_version]), 1)
+            self.assertEqual(version_check.main([]), 2)
+
+            missing_rc, missing_report = smoke.run_smoke(app)
+            self.assertEqual((missing_rc, missing_report), (2, {}))
+
+            home = root / "isolated-home"
+            (home / "last_failures.json").parent.mkdir(parents=True)
+            (home / "last_failures.json").write_text("not-json", encoding="utf-8")
+            self.assertEqual(smoke._read_last_failures(home), {"_parse_error": True})  # discipline-ok(R5): verify smoke fail-closed parsing of its private failure artifact
+            self.assertFalse(home.exists() and (home / "debug.log").exists())
+
+    def test_in_process_mutation_judges_cover_version_pyz_feature_and_smoke_tools(self):
+        from tools import dist_version_check as version_check
+        from tools import release_feature_check as feature
+        from tools import smoke_frozen_app as smoke
+        from tools import verify_dmg_pyz as pyz
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(version_check.self_test(), 0)
+            self.assertEqual(feature.self_test(), 0)
+            self.assertEqual(pyz.self_test(), 0)
+            self.assertEqual(smoke.self_test(), 0)
+
+    def test_temporary_bundle_readers_cover_pyz_and_constant_entry_paths(self):
+        from tools import verify_bundle_consts as consts
+        from tools import verify_dmg_pyz as pyz
+
+        class Archive:
+            toc = {"PYZ-00.pyz"}
+
+            def extract(self, name):
+                self_name = name
+                return b"fixture-pyz" if self_name.startswith("PYZ") else compile("VALUE = 1", "<entry>", "exec")
+
+        class Pyz:
+            toc = {"fixture_module": object()}
+
+            def __init__(self, _path):
+                pass
+
+            def extract(self, _name):
+                return compile("VALUE = 1", "<fixture>", "exec")
+
+        with tempfile.TemporaryDirectory(prefix="sf-task3-readers-") as directory:
+            root = Path(directory)
+            app = root / "Candidate.app"
+            exe = app / "Contents" / "MacOS" / "Candidate"
+            exe.parent.mkdir(parents=True)
+            exe.write_bytes(b"fixture")
+            (app / "Contents" / "Info.plist").write_bytes(__import__("plistlib").dumps({
+                "CFBundleExecutable": "Candidate",
+                "CFBundleShortVersionString": "9.9.9",
+            }))
+            with mock.patch.object(pyz, "CArchiveReader", return_value=Archive()), \
+                    mock.patch.object(pyz, "ZlibArchiveReader", Pyz):
+                bundle = pyz.Bundle(app)
+                try:
+                    self.assertIn("fixture_module", bundle.entries())
+                    self.assertIsNotNone(bundle.code("fixture_module"))
+                    self.assertIs(bundle.code("fixture_module"), bundle.code("fixture_module"))
+                finally:
+                    bundle.dispose()
+
+            with mock.patch.object(consts, "CArchiveReader", return_value=Archive()):
+                extracted = consts.extract_pyz(exe)
+            try:
+                self.assertEqual(extracted.read_bytes(), b"fixture-pyz")
+            finally:
+                __import__("shutil").rmtree(extracted.parent, ignore_errors=True)
+
+    def test_install_route_cli_refuses_unknown_and_all_skipped_without_external_actions(self):
+        from tools import verify_install_paths as install_paths
+
+        with tempfile.TemporaryDirectory(prefix="sf-task3-routes-") as directory:
+            root = Path(directory)
+            with mock.patch.object(install_paths.tempfile, "mkdtemp", return_value=str(root)), \
+                    mock.patch.object(install_paths, "clear_immutable"), \
+                    mock.patch.object(install_paths.shutil, "rmtree"):
+                with mock.patch.object(install_paths.sys, "argv", ["tool", "--bad"]):
+                    self.assertEqual(install_paths.main(), 2)
+                with mock.patch.object(install_paths, "ROUTES", (("fixture", "no_fixture"),)), \
+                        mock.patch.object(install_paths, "route_callable", return_value=lambda _work: (_ for _ in ()).throw(install_paths.NoFixture("fixture missing"))), \
+                        mock.patch.object(install_paths.sys, "argv", ["tool"]):
+                    self.assertEqual(install_paths.main(), 1)
+
+
+class QualityEvidenceBoundaryCoverage(SFCase):
+    """Characterization probes for quality receipts and candidate policy failures."""
+
+    def test_receipt_rejects_missing_corrupt_expired_and_changed_identity(self):
+        with tempfile.TemporaryDirectory(prefix="sf-final-quality-receipt-") as directory:
+            root = Path(directory)
+            (root / "probe.py").write_text("fixture\n", encoding="utf-8")
+            receipt_path = root / "receipt.json"
+            receipt_path.write_text("{}", encoding="utf-8")
+            for mutation, expected in (
+                    ({"machine": None}, "执行设备信息缺失"),
+                    ({"source_end": "different"}, "源码已变"),
+                    ({"level": 99}, "测试层级"),
+                    ({"ended_at": "not-a-time"}, "执行时间无效"),
+                    ({"log": "../outside.log"}, "执行日志路径无效")):
+                with self.subTest(mutation=mutation):
+                    receipt = {
+                        "schema_version": 1,
+                        "producer": "quality_evidence.run",
+                        "argv": ["/usr/bin/true"],
+                        "machine": {"system": "Darwin", "release": "fixture",
+                                    "architecture": "arm64", "device_id": "fixture"},
+                        "exit_code": 0,
+                        "stable": True,
+                        "source_start": "source",
+                        "source_end": "source",
+                        "workspace_stable": True,
+                        "workspace_start": "workspace",
+                        "workspace_end": "workspace",
+                        "timed_out": False,
+                        "level": 1,
+                        "started_at": "2026-11-30T12:00:00+00:00",
+                        "ended_at": "2026-11-30T12:01:00+00:00",
+                        "log": "command.log",
+                        "log_sha256": "0" * 64,
+                    }
+                    receipt.update(mutation)
+                    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+                    errors = quality_evidence.check_receipt(receipt_path, "source")
+                    self.assertTrue(any(expected in item for item in errors), errors)
+
+    def test_verify_reports_absolute_symlink_and_missing_receipts_without_external_actions(self):
+        with tempfile.TemporaryDirectory(prefix="sf-final-quality-verify-") as directory:
+            base = Path(directory)
+            record = quality_evidence.template()
+            record.update({
+                "intent": "receipt boundary fixture",
+                "scope": ["tools/quality_evidence.py"],
+                "acceptance": ["receipt is bound"],
+                "acceptance_map": [{"acceptance": "receipt is bound", "evidence_index": 0}],
+                "verification_evidence": [{"command": "/usr/bin/true", "exit_code": 0,
+                                             "receipt": "missing.json"}],
+            })
+            with mock.patch.object(quality_evidence, "source_snapshot",
+                                   return_value={"fingerprint": "source"}), \
+                    mock.patch.object(quality_evidence, "impact",
+                                       return_value={"unmapped_changes": []}), \
+                    mock.patch.object(quality_evidence, "manifest",
+                                       side_effect=ValueError("fixture manifest failure")):
+                errors = quality_evidence.verify(
+                    base, record, base, base / "manifest.json")
+            self.assertTrue(any("missing.json" in item for item in errors), errors)
+            self.assertTrue(any("manifest" in item for item in errors), errors)
+            for value in ("/tmp/receipt.json", "../receipt.json", ""):
+                with self.subTest(value=value), self.assertRaises(ValueError):
+                    quality_evidence.resolve_reference(base, value)
+            target = base.parent / "target.json"
+            target.write_text("{}", encoding="utf-8")
+            (base / "link").symlink_to(target)
+            with self.assertRaises(ValueError):
+                quality_evidence.resolve_reference(base, "link")
+
+    def test_candidate_policy_reports_missing_qualification_and_artifact_roles(self):
+        with tempfile.TemporaryDirectory(prefix="sf-final-quality-policy-") as directory:
+            root = Path(directory)
+            record = quality_evidence.template()
+            record.update({"status": "release_candidate"})
+            record.pop("release_qualification")
+            record.pop("release_artifacts")
+            with mock.patch.object(quality_evidence, "verify", return_value=[]):
+                errors = quality_evidence.verify_release_candidate(
+                    root, record, root, root / "manifest.json")
+            self.assertTrue(any("release_qualification" in item for item in errors), errors)
+            self.assertTrue(any("release_artifacts" in item for item in errors), errors)
+            self.assertTrue(any("正式产物角色缺失" in item for item in errors), errors)
+
+    def test_published_ledger_transition_rejects_bad_lock_and_accepts_exact_transition(self):
+        with tempfile.TemporaryDirectory(prefix="sf-final-quality-ledger-") as directory:
+            root = Path(directory)
+            ledger = root / "tools" / "release_sequence_ledger.json"
+            ledger.parent.mkdir()
+            payload = {"releases": [{"version": VERSION, "sequence": 1, "status": "allocated"}]}
+            ledger.write_text(json.dumps(payload), encoding="utf-8")
+            lock = root / "tools" / "release_sequence_ledger.json.lock"
+            lock.write_text("busy", encoding="utf-8")
+            self.assertEqual(set(), quality_evidence.published_ledger_transition(root, VERSION, 1))
+            lock.write_text("", encoding="utf-8")
+            current = {"releases": [{"version": VERSION, "sequence": 1, "status": "published"}]}
+            ledger.write_text(json.dumps(current), encoding="utf-8")
+            with mock.patch.object(quality_evidence, "_git", return_value=json.dumps(payload)):
+                self.assertEqual({"tools/release_sequence_ledger.json",
+                                  "tools/release_sequence_ledger.json.lock"},
+                                 quality_evidence.published_ledger_transition(root, VERSION, 1))
+
+
+class Task4ExternalReadbackCoverage(SFCase):
+    """Task 4 local-only coverage for release readers and immutable boundaries."""
+
+    def test_public_history_rejects_missing_blob_content_without_following_more_pages(self):
+        calls = []
+
+        def api(path):
+            calls.append(path)
+            if path == "git/commits/tip":
+                return {"sha": "tip", "parents": [], "tree": {"sha": "tree"}, "message": "safe"}
+            if path.startswith("git/trees/"):
+                return {"tree": [{"path": "README.md", "type": "blob", "sha": "blob"}], "truncated": False}
+            if path == "git/blobs/blob":
+                return {"encoding": "base64"}
+            raise AssertionError(path)
+
+        with mock.patch.object(public_release, "github_api_json", side_effect=api), \
+                self.assertRaisesRegex(ValueError, "invalid"):
+            public_release.audit_public_history_api("tip", "/private-home")
+        self.assertEqual(calls, ["git/commits/tip", "git/trees/tree?recursive=1", "git/blobs/blob"])
+
+    def test_public_source_readback_rejects_tree_without_entries_before_blob_fetch(self):
+        calls = []
+
+        def api(path):
+            calls.append(path)
+            if path == "git/ref/heads/public-source":
+                return {"object": {"sha": "tip"}}
+            if path == "git/commits/tip":
+                return {"sha": "tip", "parents": [], "tree": {"sha": "tree"}, "message": "safe"}
+            if path.startswith("git/trees/"):
+                return {"truncated": False}
+            raise AssertionError(path)
+
+        with mock.patch.object(public_release, "github_api_json", side_effect=api), \
+                self.assertRaisesRegex(ValueError, "invalid"):
+            public_release.audit_public_history_api("tip", "/private-home")
+        self.assertNotIn("git/blobs/", " ".join(calls))
+
+    def test_manifest_readback_rejects_invalid_json_without_marking_release_live(self):
+        with mock.patch.object(publisher, "_fetch_manifest_bytes", return_value=b"not-json"), \
+                mock.patch.object(publisher, "read_contents_main", side_effect=AssertionError("write/read API called")):
+            with self.assertRaises((ValueError, json.JSONDecodeError, SystemExit)):
+                publisher.verify_live_manifest("offline-token", VERSION, b"not-json")
+
+    def test_ota_resume_unknown_remote_never_calls_next_operation(self):
+        with tempfile.TemporaryDirectory(prefix="sf-task4-ota-") as directory:
+            store = ota_protocol.OtaReceiptStore(Path(directory) / "receipt.json",
+                                                   {"id": "REL-0123456789ab", "digest": "a" * 64},
+                                                   "b" * 64)
+            store.begin("zip_upload_or_reuse", "archive.zip", ["upload"], "upload")
+            store.finish("zip_upload_or_reuse", candidate_bytes=b"candidate")
+            performed = []
+            with self.assertRaisesRegex(ValueError, "unknown"):
+                ota_protocol.resume_ota_substep(
+                    {"id": "REL-0123456789ab", "digest": "a" * 64},
+                    {"digest": "b" * 64, "zip": b"candidate"}, store,
+                    remote_reader=lambda _step: (_ for _ in ()).throw(TimeoutError("offline")),
+                    perform=performed.append,
+                )
+            self.assertEqual(performed, [])
+
+    def test_desktop_sync_refresh_refuses_bad_manifest_without_mutating_document(self):
+        with tempfile.TemporaryDirectory(prefix="sf-task4-desktop-") as directory:
+            root = Path(directory)
+            folder, repo = desktop_folder_sync.make_fixture(root)
+            document = folder / "notes.md"
+            before = document.read_bytes()
+            desktop_folder_sync.edit_manifest(folder, version="wrong")
+            self.assertEqual(desktop_folder_sync.refresh(folder, desktop_folder_sync.VER, repo, [], root / "backup"), 1)
+            self.assertEqual(document.read_bytes(), before)
+
+    def test_reuse_uploaded_archive_requires_exact_remote_bytes_and_skips_upload(self):
+        archive = Path(tempfile.mkdtemp(prefix="sf-task4-archive-")) / "Skyrocket-9.9.9-macos.zip"
+        self.addCleanup(lambda: shutil.rmtree(archive.parent, ignore_errors=True))
+        archive.write_bytes(b"candidate")
+        release = {"assets": [{"name": archive.name, "size": len(b"candidate"), "id": 7}]}
+        with mock.patch.object(publisher, "download_asset", return_value=b"candidate") as download, \
+                mock.patch.object(publisher, "request", side_effect=AssertionError("must not upload")):
+            self.assertEqual(publisher.reuse_uploaded_archive("token", release, archive, b"candidate")["id"], 7)
+        download.assert_called_once()
+        with mock.patch.object(publisher, "download_asset", return_value=b"different"):
+            with self.assertRaisesRegex(SystemExit, "字节不同"):
+                publisher.reuse_uploaded_archive("token", release, archive, b"candidate")
+
+    def test_manifest_pointer_write_rejects_changed_readback_before_legacy_asset(self):
+        with mock.patch.object(publisher, "request") as request, \
+                mock.patch.object(publisher, "read_contents_main", return_value={
+                    "content": __import__("base64").b64encode(b"different").decode(),
+                }):
+            with self.assertRaisesRegex(SystemExit, "原始字节不一致"):
+                publisher.publish_manifest_pointer("token", b"candidate", expected_sha="sha")
+        request.assert_called_once()
+
+    def test_ci_readback_requires_a_complete_public_branch_run_and_both_jobs(self):
+        run = {"id": 1, "run_number": 3, "head_sha": "tip", "head_branch": "public-source",
+               "status": "completed", "conclusion": "success"}
+        with mock.patch.object(release_readback, "api", side_effect=[
+                {"workflow_runs": [run]}, {"jobs": [{"name": "test-offscreen", "conclusion": "success"}]}
+        ]):
+            with self.assertRaisesRegex(ValueError, "两项任务"):
+                release_readback.check_ci("tip")
+
+    def test_public_history_api_rejects_truncated_tree_before_blob_requests(self):
+        calls = []
+
+        def api(path):
+            calls.append(path)
+            if path == "git/commits/tip":
+                return {"sha": "tip", "parents": [], "tree": {"sha": "tree"}, "message": "safe"}
+            return {"tree": [], "truncated": True}
+
+        with mock.patch.object(public_release, "github_api_json", side_effect=api), \
+                self.assertRaisesRegex(ValueError, "truncated"):
+            public_release.audit_public_history_api("tip", "/private-home")
+        self.assertEqual(calls, ["git/commits/tip", "git/trees/tree?recursive=1"])

@@ -638,11 +638,22 @@ class LedgerLifecycleViaCli(SFCase):
         self.assertIsNone(mine["observed_at"], "走查发现没有首次出现时刻，却被盖了起点")
         self.assertEqual(mine["found_by"], "maintainer_found")
         self.assertEqual(mine["locate_unknown_reason"], qt.MAINTAINER_FOUND_REASON)
-        rc, out = self._cli(["--rootcause", "Z95"])
+        rc, out = self._cli(["--rootcause", "Z95", "--why-missed", "走查时未覆盖真实入口",
+                             "--missed-shape", "sample_class"])
         self.assertEqual(rc, 0, out)
         self.assertEqual(self._mine("Z95")["locate_unknown_reason"], qt.MAINTAINER_FOUND_REASON,
                          "盖根因戳把走查发现的理由改成了“开条时没盖起点”")
         self.assertIsNone(qt.locate_minutes(self._mine("Z95")))
+        rc, out = self._cli(["--close", "Z95", "--fixed-version", V_BUCKET4,
+                             "--failed-lines", "verify", "--defense", "真实入口回归"])
+        self.assertEqual(rc, 0, out)
+        mine = self._mine("Z95")
+        self.assertIsNotNone(mine["rootcause_at"],
+                             "维护者走查的根因确认时刻应保留为可审计事实")
+        self.assertIsNone(qt.locate_minutes(mine),
+                          "维护者走查没有首次现象起点，不能凭根因戳伪造定位时长")
+        self.assertEqual(qt.validate(qt.load(self.ledger)), [],
+                         "维护者走查条目完整收口后必须仍能通过台账校验")
 
     def test_没有起点的非走查条目盖根因时记下起点无法追溯(self):
         rc, out = self._cli(["--open", "旧式条目", "--id", "Z97", "--channel", "online_user",
@@ -667,6 +678,20 @@ class LedgerLifecycleViaCli(SFCase):
                              "--observed-at", T_1000, "--source", "rehearsal"])
         self.assertEqual(rc, 2, out)
         self.assertEqual(len(qt.load(self.ledger)["entries"]), before)
+
+    def test_走查发现的未收口条目开单时写清防线仍能通过校验(self):
+        rc, out = self._cli(["--open", "另立项的问题", "--id", "Z98",
+                             "--channel", "shipped_unnoticed", "--found-version", V_BUCKET4,
+                             "--found-by", "maintainer_found", "--source", "rehearsal",
+                             "--failed-lines", "verify", "--defense", "另立项跟踪"])
+        self.assertEqual(rc, 0, out)
+        rc, out = self._cli(["--rootcause", "Z98", "--why-missed", "走查发现未覆盖的情形",
+                             "--missed-shape", "sample_class"])
+        self.assertEqual(rc, 0, out)
+        mine = self._mine("Z98")
+        self.assertIsNone(mine["fixed_version"], "另立项条目不能被假装收口")
+        self.assertEqual(qt.validate(qt.load(self.ledger)), [],
+                         "已归防线的维护者未收口条目必须通过台账校验")
 
 
 class CliReadOnly(SFCase):

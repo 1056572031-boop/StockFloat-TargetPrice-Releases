@@ -323,18 +323,27 @@ def run_force_top(liquid=False):
     _marker("fixes_first_pass", int(getattr(host, "_top_fixes", 0)))
 
     # ② 稳态收敛：WindowServer 最多允许一次异步同步补正，之后必须连续三拍不再完整置顶。
+    # 每拍给合成服务一个与生产看门狗同节奏的 250ms 回写窗口；紧密连续调用会把
+    # 上一拍尚未反映的层级状态误记为持续不稳定。
     initial_fixes = int(getattr(host, "_top_fixes", 0))
     fixes_after_first = initial_fixes
     stable_passes = 0
-    for _ in range(5):
-        _app().processEvents()
+    waited_for_window_server = True
+    # WindowServer 满载时，唯一一次异步补正可能落在第 3 拍；仍需随后连续三拍
+    # 不再完整置顶才能证明收敛，因此观察 6 拍而不是 5 拍。
+    steady_observations = 6
+    for _ in range(steady_observations):
         host._force_top()  # discipline-ok(R5): 被测对象本身就是 GlassMixin 的私有入口
+        time.sleep(0.25)
+        _app().processEvents()
         now_fixes = int(getattr(host, "_top_fixes", 0))
         if now_fixes == fixes_after_first:
             stable_passes += 1
         else:
             fixes_after_first = now_fixes
             stable_passes = 0
+    _marker("steady_state_waited_for_window_server", waited_for_window_server)
+    _marker("steady_state_observations", steady_observations)
     _marker("steady_state_converged", stable_passes >= 3)
     _marker("steady_state_stable_passes", stable_passes)
     _marker("steady_state_logs_nothing", not host.retop)

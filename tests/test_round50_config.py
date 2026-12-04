@@ -163,7 +163,7 @@ class TestNotificationOutbox(_ConfigDirCase):
         self.assertEqual(saved["custom"], {"keep": True})
 
     def test_resync_rejects_event_until_backup_is_durable(self):
-        original_write = sf_config._atomic_write_json  # discipline-ok(R5): 故障注入恢复副本原子写，验证同步确认不会绕过备份持久化。
+        original_write = sf_config._atomic_write_json  # discipline-ok(R5): 故障注入只观察备份原子写，保持主文件写入真实执行。
 
         def fail_backup(path, payload):
             if os.path.abspath(path) == os.path.abspath(self.bak):
@@ -182,17 +182,17 @@ class TestNotificationOutbox(_ConfigDirCase):
             self.assertFalse(sf_config.sync_target_notification_outbox([self.event]))
 
     def test_resync_repairs_backup_before_confirming_event(self):
-        original_write = sf_config._atomic_write_json  # discipline-ok(R5): 故障注入恢复副本原子写，验证一次失败后重试可修复副本。
-        failed = {"value": True}
+        original_write = sf_config._atomic_write_json  # discipline-ok(R5): 故障注入只观察备份原子写，保持主文件写入真实执行。
+        failed = {"value": 0}
 
-        def fail_once(path, payload):
-            if (failed["value"] and
-                    os.path.abspath(path) == os.path.abspath(self.bak)):
-                failed["value"] = False
-                raise OSError("backup unavailable")
+        def fail_second_backup(path, payload):
+            if os.path.abspath(path) == os.path.abspath(self.bak):
+                failed["value"] += 1
+                if failed["value"] == 2:
+                    raise OSError("backup unavailable")
             return original_write(path, payload)
 
-        with mock.patch.object(sf_config, "_atomic_write_json", side_effect=fail_once):
+        with mock.patch.object(sf_config, "_atomic_write_json", side_effect=fail_second_backup):
             self.assertFalse(sf_config.save_alerts(
                 [self.alert], "sh600519", outbox_events=[self.event]))
         self.assertTrue(sf_config.sync_target_notification_outbox([self.event]))
@@ -1087,6 +1087,14 @@ class TestHasPendingTicks(_ConfigDirCase):
             self._store_with_tick(default_queue, "sh600519")
             self.assertTrue(sf_config._has_pending_ticks("sh600519"), "默认路径要落在配置文件旁边")  # discipline-ok(R5): 判定函数没有公开入口，要测的就是它的出口
             self.assertFalse(sf_config._has_pending_ticks("sz000001"), "别的股票的行不算")  # discipline-ok(R5): 判定函数没有公开入口，要测的就是它的出口
+
+    def test_a_corrupt_queue_is_treated_as_pending(self):
+        """坏库只能说明无法确认，不能据此删除休眠目标价。"""
+        broken = os.path.join(self.dir, "corrupt.sqlite")
+        with open(broken, "wb") as stream:
+            stream.write(b"not sqlite")
+        with mock.patch.dict(os.environ, {"SF_TARGET_TICKS_PATH": broken}):
+            self.assertTrue(sf_config._has_pending_ticks("sh600519"))  # discipline-ok(R5): 仅有内部判定函数可直接证明坏库的保守结果。
 
     def test_an_unreadable_queue_is_treated_as_pending(self):
         broken = os.path.join(self.dir, "broken.sqlite")

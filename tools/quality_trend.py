@@ -730,7 +730,7 @@ def validate(data: dict[str, Any], target_version: str | None = None) -> list[st
             errs.append(f"{eid}: missed_shape「{e.get('missed_shape')}」不在名单 {MISSED_SHAPES}")
         # 时刻戳的自洽：有终点必须有起点，起点不能晚于终点
         ob, ra = e.get("observed_at"), e.get("rootcause_at")
-        if ra and not ob:
+        if ra and not ob and e.get("found_by") != "maintainer_found":
             errs.append(f"{eid}: 有 rootcause_at 却没有 observed_at —— 定位时长无法成立，"
                         "疑似回填了终点时刻")
         if ob and ra:
@@ -849,9 +849,9 @@ def cmd_open(args: argparse.Namespace) -> int:
         "introduced_note": args.note,
         "found_version": args.found_version or args.version or None,
         "fixed_version": None,
-        "failed_lines": [],
+        "failed_lines": args.failed_lines,
         "why_missed": None,
-        "defense_added": None,
+        "defense_added": args.defense,
         # 起点默认=现在；从日志锚点开条时必须显式传 --observed-at，
         # 否则"定位时长"会把「从敲命令起」当成「从现象出现起」，是个系统性低估。
         "observed_at": None if walkthrough else (args.observed_at or now_iso()),

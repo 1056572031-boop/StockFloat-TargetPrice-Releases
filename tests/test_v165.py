@@ -70,6 +70,7 @@ class _WinCase(unittest.TestCase):
             patch.object(sf_quote, "http_get", _fake_http_get),
             patch.object(m, "start_icon_worker", lambda: None),
             patch.object(m.FloatWindow, "_force_top", lambda self: None),
+            patch.object(m.QuoteRuntimeController, "start", lambda self, *args: None),  # discipline-ok(R5): 直接调用 _fetch_quote 的熔断夹具必须阻止构造期后台线程竞争同一防重入锁。
         ]
         for p in self._patches:
             p.start()
@@ -687,6 +688,11 @@ class TestNSLogFormatContract(unittest.TestCase):
 # =====================================================================
 class TestQuoteDataErrorCircuitBreaker(_WinCase):
     """改动1 回归：QuoteDataError 必须触发降频，而非保持正常高频。"""
+
+    def test_fixture_does_not_start_quote_runtime(self):
+        """直接调用 _fetch_quote 时，夹具不得让后台行情线程竞争防重入锁。"""
+        self.assertIsNone(self.win._quote_runtime.quote_thread)  # discipline-ok(R5): 验证构造期行情线程未启动，才可证明手动熔断调用不会被锁竞争跳过。
+        self.assertIsNone(self.win._quote_runtime.minute_thread)  # discipline-ok(R5): 分时线程同样不得在此夹具中与窗口关闭流程并发。
 
     def _arm(self):
         """让底层 fetch_quote 抛 QuoteDataError，并 spy _on_poll_result 同时保留真实状态机。"""

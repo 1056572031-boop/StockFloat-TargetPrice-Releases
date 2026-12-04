@@ -361,11 +361,12 @@ for (let attempt = 0; attempt < 6 && !liveOk && Date.now() - readbackStarted < R
     }));
     const downloadsOk = downloadChecks.every(check => check.ok);
     const expectedDmg = `Skyrocket-V${version}.dmg`;
+    const hasPrimaryDownloadLink = /<a\b(?=[^>]*\bdata-dl\b)(?=[^>]*\bhref="\/download\?)[^>]*>/.test(pageBody);
     liveOk = pageResponse.ok && healthResponse.ok && healthBody.database === true
       && healthBody.build_version === version && pageBody.includes("下载 Mac 版")
       && pageBody.includes('class="logo"') && pageBody.includes("三步装好")
       && pageBody.includes(expectedDmg) && pageBody.includes(`version=${version}`)
-      && pageBody.includes('data-dl href="/download?') && /<script defer src="\/assets\/landing\.js\?v=[0-9a-f]{10}"><\/script>/.test(pageBody)
+      && hasPrimaryDownloadLink && /<script defer src="\/assets\/landing\.js\?v=[0-9a-f]{10}"><\/script>/.test(pageBody)
       && !pageBody.includes('href="#"') && !pageBody.includes("#started") && !pageBody.includes("__CURRENT_")
       && buttonCount >= 3 && assetsOk && rangeOk && privacyResponse.ok && noCookieOnOpen && headersOk && downloadsOk
       && privacyBody.includes("处理者") && privacyBody.includes("保存 30 天") && privacyBody.includes("同一浏览器在 60 秒内重复下载同一文件只记录一次")

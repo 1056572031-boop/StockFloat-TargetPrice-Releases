@@ -28,11 +28,13 @@ from tools import release_resume  # noqa: E402
 from tools import release_state  # noqa: E402
 
 
-PRODUCTION_BUILD_RELEASE_SHA256 = "d61cf247c42c62d03b646868009c9bc801a59b276f5fbea86838bc18dae36f61"
+PRODUCTION_BUILD_RELEASE_SHA256 = "d1e20fec4aaaa0ef5c2b6c5af0f18cb8025a55c24a054b15a93fd1a97287030e"
 
 
 def _ignore_copy(_directory: str, names: list[str]) -> set[str]:
-    ignored = {".git", ".venv", "build", "outputs", "__pycache__", "node_modules", ".wrangler"}
+    # .qoder（并行工作树，可达数百 MB）与 dist（打包产物）都不进版本库、夹具也不用；
+    # 带上它们时满载回归下复制 + git add + 清理会超过单用例 60 秒上限（2026-11-30 两轮实测）。
+    ignored = {".git", ".venv", "build", "dist", "outputs", ".qoder", "__pycache__", "node_modules", ".wrangler"}
     return ignored.intersection(names)
 
 

@@ -25,7 +25,10 @@ class QuoteState:
     minute_day: str = ""
     minute_stale: bool = False
     minute_last_ok_at: float = 0.0
+    minute_retry_backoff_streak: int = 0
     net_ok: bool = True
+    quote_stale: bool = False
+    quote_clock_skew_sec: float = 0.0
     quote_fail: int = 0
     last_ok_time: Any = None
     real_price: float = 0.0

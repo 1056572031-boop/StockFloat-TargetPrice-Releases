@@ -372,8 +372,9 @@ def bind(root: Path, version: str, limitations: dict[str, list[str]], old_app: P
     return path
 
 
-def write_qualification(root: Path, value: dict[str, Any], path: Path) -> None:
-    manifest = evidence.manifest(root, value, path.parent)
+def write_qualification(root: Path, value: dict[str, Any], path: Path,
+                        *, source_override: dict[str, Any] | None = None) -> None:
+    manifest = evidence.manifest(root, value, path.parent, source_override=source_override)
     manifest_file = path.with_suffix(".manifest.json")
     evidence.atomic_json(manifest_file, manifest)
     verify_errors = evidence.verify_release_candidate(root, value, path.parent, manifest_file)
@@ -386,18 +387,30 @@ def write_qualification(root: Path, value: dict[str, Any], path: Path) -> None:
 
 def complete(root: Path, version: str, limitations: dict[str, list[str]], state: Path,
              readback: Path, walkthrough: Path, evidence_path: Path | None = None,
-             label: str | None = None) -> Path:
+             label: str | None = None, *, frozen: bool = False) -> Path:
     folder = evidence.release_identity.archive_folder_name(version, label)  # 标签不合法时动手之前就拒绝
     pre_path = record_path(root, version)
     value = evidence.load(pre_path)
     fingerprint = evidence.source_snapshot(root)["fingerprint"]
     if value.get("status") != "release_candidate":
         raise EvidenceError("发布后记录只能从 release_candidate 候选记录生成")
-    if value.get("artifact_fingerprint", {}).get("source") != fingerprint:
-        raise EvidenceError("发布后记录候选源码指纹已变化")
+    frozen_fingerprint = value.get("artifact_fingerprint", {}).get("source")
+    if frozen_fingerprint != fingerprint:
+        if not frozen:
+            raise EvidenceError("发布后记录候选源码指纹已变化")
+    receipt_fingerprint = fingerprint
+    if frozen:
+        fingerprint = frozen_fingerprint
+    if frozen:
+        value["artifact_fingerprint"]["source"] = frozen_fingerprint
+        source_override = dict(value.get("source", {}))
+    else:
+        source_override = None
+    # Keep the current maintenance snapshot out of the frozen manifest, but use
+    # it for receipts and unmapped-change review below.
     directory = evidence_path or evidence_dir(root, version, True)
-    read_receipt = pick_receipt_contains(directory, readback, fingerprint, root)
-    walk_receipt = pick_receipt_contains(directory, walkthrough, fingerprint, root)
+    read_receipt = pick_receipt_contains(directory, readback, receipt_fingerprint, root)
+    walk_receipt = pick_receipt_contains(directory, walkthrough, receipt_fingerprint, root)
     value = copy.deepcopy(value)
     value["change_id"] = "CHANGE-" + uuid.uuid4().hex[:12]
     value["release_qualification"]["stage"] = "complete"
@@ -423,8 +436,8 @@ def complete(root: Path, version: str, limitations: dict[str, list[str]], state:
     if out.exists():
         raise EvidenceError(f"不覆盖已有发布后记录: {out.name}")
     evidence.atomic_json(out, value)
-    write_qualification(root, value, out)
-    release_state.finish(root, state, out, readback, walkthrough)
+    write_qualification(root, value, out, source_override=source_override)
+    release_state.finish(root, state, out, readback, walkthrough, frozen=frozen)
     return out
 
 
@@ -492,6 +505,8 @@ def parser() -> argparse.ArgumentParser:
     value.add_argument("--walkthrough", type=Path)
     value.add_argument("--evidence-dir", type=Path)
     value.add_argument("--label", help="同版本号再发布时的归档标签，范围里的归档文件夹随之变为 vX.Y.Z-标签")
+    value.add_argument("--frozen-published", action="store_true",
+                       help="发布后验收：绑定冻结发行身份，允许维护源码前进但不替代历史候选")
     value.add_argument("--repo")
     value.add_argument("--sha")
     value.add_argument("--timeout", type=float, default=600.0)
@@ -528,7 +543,7 @@ def main(argv: list[str] | None = None) -> int:
         if any(item is None for item in required):
             raise EvidenceError("complete 必须提供 --state、--readback、--walkthrough")
         complete(root, version, limitations, args.state, args.readback, args.walkthrough, args.evidence_dir,
-                 args.label)
+                 args.label, frozen=args.frozen_published)
         return 0
     except (EvidenceError, OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
         print(f"release_evidence: {exc}", file=sys.stderr)

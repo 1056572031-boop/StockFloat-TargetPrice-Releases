@@ -265,7 +265,8 @@ class MinuteLoopAfterClose(LoopCase):
     def test_success_returns_to_the_hourly_cadence(self):
         fetch_times = self.drive("_minute_loop", "_fetch_minute",
                                  self.minute_fetcher([False, True]), laps=100)
-        self.assertEqual(fetch_times, [0.0, 4.0])
+        self.assertEqual(fetch_times, [0.0, 6.0],
+                         "盘后失败按独立5秒退避（2秒调度粒度），成功后回到60分钟；不得复用日内快速窗口")
 
 
 class WakeFromSleepRefetches(LoopCase):

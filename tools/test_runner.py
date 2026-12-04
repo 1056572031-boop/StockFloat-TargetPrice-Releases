@@ -46,6 +46,7 @@ import contextlib
 import faulthandler
 import gc
 import json
+import math
 import os
 import pathlib
 import random
@@ -579,6 +580,28 @@ def gc_at_test_boundary():
     return os.environ.get("SF_GC_AT_TEST_BOUNDARY", "") == "1"
 
 
+def test_timeout(seconds):
+    """Mark one unusually expensive test with a bounded local timeout."""
+    if (not isinstance(seconds, (int, float)) or isinstance(seconds, bool) or
+            not math.isfinite(seconds) or seconds <= 0):
+        raise ValueError("test timeout must be a positive number")
+
+    def decorate(method):
+        method._sf_timeout = float(seconds)
+        return method
+
+    return decorate
+
+
+def timeout_for(test, default):
+    """Return a test-specific timeout when its method opts in explicitly."""
+    if default <= 0:
+        return default
+    method = getattr(test, getattr(test, "_testMethodName", ""), None)
+    value = getattr(method, "_sf_timeout", None)
+    return value if isinstance(value, (int, float)) and value > 0 else default
+
+
 class _Result(unittest.TextTestResult):
     """给每个用例挂超时：到点 dump 全线程栈并退出进程。"""
 
@@ -591,9 +614,10 @@ class _Result(unittest.TextTestResult):
     def startTest(self, test):
         _clear_tool_alias_modules()
         _current_case[0] = test.id()
-        if self._timeout > 0:
+        timeout = timeout_for(test, self._timeout)
+        if timeout > 0:
             # exit=True：超时后打印栈并 os._exit，避免整轮无限挂起
-            faulthandler.dump_traceback_later(self._timeout, exit=True)
+            faulthandler.dump_traceback_later(timeout, exit=True)
         if self._ledger is not None:
             self._ledger.start(test.id())
         super().startTest(test)

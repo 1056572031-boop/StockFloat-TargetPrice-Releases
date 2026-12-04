@@ -262,16 +262,17 @@ def main():
         del app
 
 
-if __name__ == "__main__":
-    # 自检必须在**任何产品模块被导入之前**分流：judge() 的可信度正来自它不依赖被验对象，
-    # 一旦自检顺手 import 了 sf_ui_render，"上限跟着常量变钝"这类缺陷就再也测不出来。
-    if "--self-test" in sys.argv[1:]:
-        sys.exit(self_test())
-    sys.exit(main())
+def cli(argv=None):
+    """分流自检与真实渲染入口；未知参数绝不构造窗口后静默忽略。"""
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args == ["--self-test"]:
+        return self_test()
+    if args:
+        print("用法：verify_bottom_gap_px.py [--self-test]", file=sys.stderr)
+        return 2
+    return main()
 
 
 if __name__ == "__main__":
-    if "--self-test" in sys.argv[1:]:
-        # 自检必须在**任何产品模块导入之前**分流：判据的可信度来自它不依赖被验对象
-        sys.exit(self_test())
-    sys.exit(main())
+    # 自检必须在任何产品模块导入之前分流：judge() 的可信度正来自它不依赖被验对象。
+    sys.exit(cli())

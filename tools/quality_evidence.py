@@ -786,9 +786,10 @@ def time_errors(value: Any) -> list[str]:
     return []
 
 
-def manifest(root: Path, record: dict[str, Any], base: Path | None = None) -> dict[str, Any]:
+def manifest(root: Path, record: dict[str, Any], base: Path | None = None,
+             *, source_override: dict[str, Any] | None = None) -> dict[str, Any]:
     base = base or root
-    snapshot = source_snapshot(root)
+    snapshot = source_override or source_snapshot(root)
     artifacts = []
     for item in record["artifact_fingerprint"].get("artifacts", []):
         path = resolve_reference(base, item["path"])
@@ -1212,7 +1213,8 @@ def publish_log_markers(installed_app: Path, version: str) -> list[str]:
 
 
 def post_release_record(root: Path, candidate: Path, release_log: Path,
-                        installed_app: Path, label: str | None = None) -> Path:
+                        installed_app: Path, label: str | None = None,
+                        *, followup_log: Path | None = None) -> Path:
     """Retrospective readback, not a newly minted historical execution receipt.
 
     label：同一版本号再发布（例如把已发的 Beta 同号转正）时，上一轮的 vX.Y.Z 归档文件夹已在主线上、
@@ -1259,7 +1261,17 @@ def post_release_record(root: Path, candidate: Path, release_log: Path,
         raise ValueError("装机签名无效: " + signature.stderr)
     log = release_log.read_text(encoding="utf-8")
     markers = publish_log_markers(installed_app, version)
-    if any(marker not in log for marker in markers):
+    original_markers = markers[:3]
+    if any(marker not in log for marker in original_markers):
+        raise ValueError("发布日志缺少安装、版本或已发布资产证据")
+    followup = None
+    if followup_log is not None:
+        followup = Path(followup_log)
+        followup_text = followup.read_text(encoding="utf-8")
+        followup_markers = markers[3:]
+        if any(marker not in followup_text for marker in followup_markers):
+            raise ValueError("发布后续日志缺少最终启动或收尾证据")
+    elif any(marker not in log for marker in markers[3:]):
         raise ValueError("发布日志缺少安装、发布或最终启动证据")
     try:
         raw = sf_update.fetch_manifest()
@@ -1303,8 +1315,12 @@ def post_release_record(root: Path, candidate: Path, release_log: Path,
                              "manifest_sha256": hashlib.sha256(raw).hexdigest(),
                              "archive_sha256": info.archive_sha256},
              "historical_publish_log": {"path": "publish.log", "sha256": sha256_file(release_log),
-                                        "matched_markers": markers,
+                                        "matched_markers": original_markers,
                                         "timestamp_boundary": "日志未提供结束时间；不由 mtime 推算"},
+             **({"followup_log": {"path": "followup.log", "sha256": sha256_file(followup),
+                                  "matched_markers": markers[3:],
+                                  "timestamp_boundary": "分段续跑日志，非连续发布输出"}}
+                if followup is not None else {}),
              "scenarios": scenarios,
              "permanent_exemptions": dict(PERMANENT_EXEMPTIONS),
              "capability_boundaries": {name: dict(value) for name, value in CAPABILITY_BOUNDARIES.items()},
@@ -1355,6 +1371,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--release-log", type=Path)
+    parser.add_argument("--followup-log", type=Path,
+                       help="独立发布后续事实日志；不改写原始发布日志")
     parser.add_argument("--installed-app", type=Path, default=Path("/Applications/Skyrocket.app"))
     parser.add_argument("--label", help="同版本号再发布时的归档标签（写入 outputs/release-candidates/vX.Y.Z-标签）")
     raw = list(sys.argv[1:] if argv is None else argv)
@@ -1369,7 +1387,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "post-release":
             if args.release_log is None:
                 raise ValueError("post-release 需要 --release-log")
-            print(post_release_record(root, path, args.release_log, args.installed_app, args.label))
+            print(post_release_record(root, path, args.release_log, args.installed_app, args.label,
+                                      followup_log=args.followup_log))
             return 0
         if args.command == "init":
             if path.exists():

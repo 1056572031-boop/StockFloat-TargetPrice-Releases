@@ -203,7 +203,7 @@ class TestReleaseEvidence(SFCase):
             with patch.object(tool.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout='[{"headSha":"sha","status":"completed","conclusion":"success"},{"headSha":"other"}]', stderr="")):
                 self.assertEqual(1, len(tool.gh_runs("r/o", "sha")))
 
-    def complete_in(self, label=None):
+    def complete_in(self, label=None, *, frozen=False, source_fp="fp", current_fp=None):
         """Run complete() against a minimal repo; returns (output path, record)."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -218,22 +218,29 @@ class TestReleaseEvidence(SFCase):
                            "acceptance_map": [{"acceptance": "fixture", "evidence_index": 0}],
                            "verification_evidence": [{"command": "true", "exit_code": 0}],
                            "unverified_limitations": ["fixture"],
-                           "artifact_fingerprint": {"source": "fp", "artifacts": []},
+                           "artifact_fingerprint": {"source": source_fp, "artifacts": []},
                            "status": "release_candidate"})
             quality.atomic_json(tool.record_path(root, self.version), record)
             evidence_dir = root / "complete-evidence"
-            read = self.receipt(evidence_dir / "0", "python readback.json", "fp")
-            walk = self.receipt(evidence_dir / "1", "python click.json", "fp")
+            read = self.receipt(evidence_dir / "0", "python readback.json", source_fp)
+            walk = self.receipt(evidence_dir / "1", "python click.json", source_fp)
             state = root / "state.json"
             state.write_text("{}", encoding="utf-8")
-            with patch.object(quality, "source_snapshot", return_value={"fingerprint": "fp"}), \
+            current_fp = current_fp or source_fp
+            with patch.object(quality, "source_snapshot", return_value={"fingerprint": current_fp}), \
                     patch.object(tool, "write_qualification"), \
                     patch.object(tool.release_state, "finish"), \
                     patch.object(tool, "pick_receipt_contains", side_effect=[read, walk]):
                 out = tool.complete(root, self.version, self.limitations(), state,
-                                    root / "readback.json", root / "click.json", evidence_dir, label)
+                                    root / "readback.json", root / "click.json", evidence_dir, label,
+                                    frozen=frozen)
             self.assertTrue(out.exists())
             return out, quality.load(out)
+
+    def test_complete_can_use_frozen_source_fingerprint_after_maintenance_commit(self):
+        out, record = self.complete_in(frozen=True, source_fp="fp", current_fp="maintenance", label="frozen")
+        self.assertEqual(out.name, f"quality-v{self.version}-complete.json")
+        self.assertEqual("complete", record["release_qualification"]["stage"])
 
     def test_complete_and_write_qualification(self):
         out, record = self.complete_in()
@@ -253,6 +260,14 @@ class TestReleaseEvidence(SFCase):
             with self.subTest(label=label), self.assertRaises(ValueError):
                 tool.complete(Path("/nonexistent"), self.version, self.limitations(), Path("s"),
                               Path("r"), Path("w"), None, label)
+
+    def test_cli_frozen_published_flag_reaches_complete(self):
+        with patch.object(tool, "complete") as completed, \
+                patch.object(tool, "load_limitations", return_value=self.limitations()):
+            self.assertEqual(0, tool.main(["complete", "--root", "/x", "--limitations-file", "l.json",
+                                           "--state", "s", "--readback", "r", "--walkthrough", "w",
+                                           "--frozen-published"]))
+        self.assertTrue(completed.call_args.kwargs["frozen"])
 
     def test_cli_label_reaches_complete(self):
         with patch.object(tool, "complete") as completed, \

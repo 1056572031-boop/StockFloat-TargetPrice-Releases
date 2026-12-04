@@ -249,21 +249,19 @@ class TestMinuteLoopFastRetry(_WinBase, _ControlledLoopMixin):
                                 "成功恢复后回落常规周期（不再 2.5s 快速重试）")
         self.assertEqual(deltas[6], 10.0, "恢复正常 10s 常规周期")
 
-    def test_failure_exhausts_retry_then_normal_interval(self):
-        """持续失败耗尽快速重试窗口后回落到常规周期（避免空转刷屏）。"""
-        # 前 6 次在 2.5s 快速重试窗口内（1 次触发 + 5 次重试），随后回落 1s 常规
+    def test_failure_exhausts_retry_then_exponential_backoff(self):
+        """持续失败耗尽快速重试窗口后按 2/4/8/16 秒退避，避免连接空转。"""
+        # 前 6 次在 2.5s 快速重试窗口内（1 次触发 + 5 次重试），随后进入日内退避。
         times = [1000.0, 1002.5, 1005.0, 1007.5, 1010.0, 1012.5,
-                 1013.5, 1014.5, 1015.5, 1016.5]
+                 1014.5, 1018.5, 1026.5, 1042.5]
         results = ["fail"] * 10
         fetch_times = self._drive_minute_loop(self.win, times, results)
         deltas = [round(b - a, 2) for a, b in zip(fetch_times, fetch_times[1:])]
-        # 快速重试窗口内（触发 + MINUTE_RETRY_MAX 次重试）：间隔 2.5s
+        # 快速重试窗口内（触发 + MINUTE_RETRY_MAX 次重试）：间隔 2.5s。
         self.assertEqual(deltas[0:5], [2.5, 2.5, 2.5, 2.5, 2.5],
                          "快速重试窗口间隔应为 2.5s")
-        # 窗口耗尽后回落到常规周期（不再以 2.5s 高频刷屏）
-        self.assertEqual(deltas[5], 1.0,
-                         "超过快速重试上限后应回落常规周期（1s）")
-        self.assertEqual(deltas[6], 1.0, "回落常规周期后保持 1s")
+        self.assertEqual(deltas[5:9], [2.0, 4.0, 8.0, 16.0],
+                         "超过快速重试上限后应进入日内指数退避")
 
     def test_success_resets_retry_state(self):
         """断连恢复后：持续失败状态清零，下一次失败可再次进入快速重试窗口。"""
