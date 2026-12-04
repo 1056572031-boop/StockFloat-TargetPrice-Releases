@@ -2,19 +2,19 @@
   "schema": 1,
   "channel": "stable",
   "stage": "beta",
-  "version": "1.4.121",
-  "release_sequence": 2,
-  "published_at": "2026-11-30T12:21:56Z",
+  "version": "1.4.122",
+  "release_sequence": 3,
+  "published_at": "2026-12-04T14:17:24Z",
   "bundle_id": "com.skyrocket.app",
   "app_name": "Skyrocket.app",
-  "notes": "1. 更新下载和安装流程更可靠，遇到中断或异常时更容易继续或恢复。\n2. 修复指数分时图偶尔被错误成交数据拉偏的问题，走势和纵轴显示更可靠；不会把未来时间的行情误当成当前行情。\n3. 反馈资料的保留和清理更清楚，减少重复提交、误删和清理不完整的问题。\n4. 下载页面和安装包校验更严格，降低下载到不适用文件或来源不明文件的风险。",
+  "notes": "1. 修复部分 Mac 显示所有文件扩展名时，一键安装文件被误判为异常的问题。\n2. 安装包会直接核对文件的真实安装标记，避免只因 Finder 显示方式不同而阻断安装检查。",
   "archive": {
-    "url": "https://github.com/1056572031-boop/StockFloat-TargetPrice-Releases/releases/download/版本更新/Skyrocket-1.4.121-macos.zip",
-    "size": 27303083,
-    "sha256": "35f2f2c91ffa879a46259b7ae49c75d5acd9246bf52da6137de5f8266381cd4a"
+    "url": "https://github.com/1056572031-boop/StockFloat-TargetPrice-Releases/releases/download/版本更新/Skyrocket-1.4.122-macos.zip",
+    "size": 27333808,
+    "sha256": "9d5570d7e975f4a35306fc45ceda646f07bf19028095bcbe9da4f2af86fcda7f"
   },
   "signature": {
     "algorithm": "ed25519",
-    "value": "ksY+ZOHHRRliZcexq72HGLXhLIj7AG+HdU9xXXjJAVtuWnwipDjft30vj2FakOxl87EwIRD15Cn7Hw/I7hoMAA=="
+    "value": "dadGJmxhoBYVBVEJzU8P/ZtasPSq5BQZJdsxu4Xx0ppjczwWdDkSBzOe2pzb3Q52Oc3RRZWMzOjs1i8/IdSpDA=="
   }
 }
