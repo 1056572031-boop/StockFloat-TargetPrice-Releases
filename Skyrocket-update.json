@@ -2,19 +2,19 @@
   "schema": 1,
   "channel": "stable",
   "stage": "beta",
-  "version": "1.4.122",
-  "release_sequence": 3,
-  "published_at": "2026-12-04T14:17:24Z",
+  "version": "1.4.123",
+  "release_sequence": 4,
+  "published_at": "2026-12-05T23:19:02Z",
   "bundle_id": "com.skyrocket.app",
   "app_name": "Skyrocket.app",
-  "notes": "1. 修复部分 Mac 显示所有文件扩展名时，一键安装文件被误判为异常的问题。\n2. 安装包会直接核对文件的真实安装标记，避免只因 Finder 显示方式不同而阻断安装检查。",
+  "notes": "1. 目标价提醒送达更可靠，减少重复提醒和收盘后过期提醒。\n2. 反馈记录数据库损坏时可安全恢复，减少反馈功能无法使用的情况。\n3. 反馈记录页不再提供本机撤回操作；已确认收件的反馈仍可清理本机诊断资料。",
   "archive": {
-    "url": "https://github.com/1056572031-boop/StockFloat-TargetPrice-Releases/releases/download/版本更新/Skyrocket-1.4.122-macos.zip",
-    "size": 27333808,
-    "sha256": "9d5570d7e975f4a35306fc45ceda646f07bf19028095bcbe9da4f2af86fcda7f"
+    "url": "https://github.com/1056572031-boop/StockFloat-TargetPrice-Releases/releases/download/版本更新/Skyrocket-1.4.123-macos.zip",
+    "size": 27341774,
+    "sha256": "eb9bcf783681720e6edd204b9603a859581bc0ff499901b91d1ef88b1e3acd12"
   },
   "signature": {
     "algorithm": "ed25519",
-    "value": "dadGJmxhoBYVBVEJzU8P/ZtasPSq5BQZJdsxu4Xx0ppjczwWdDkSBzOe2pzb3Q52Oc3RRZWMzOjs1i8/IdSpDA=="
+    "value": "v7z4h+k9rUtZsjqOPfPf2N2GwmeLhWnn9Imn8jC+dy0H2v6dV+cJ/ie7QAbfevnyzo81arJLFeE+Negnu2lwCw=="
   }
 }
