@@ -1396,7 +1396,15 @@ class TestPublishLogAgainstARealRelease(SFCase):
         self.assertTrue(candidates, "缺少已归档的真实发布日志金标；不要改成跳过，先恢复归档或给出替代金标")
         version_tuple, log = max(candidates)
         version = ".".join(str(part) for part in version_tuple)
-        self._assert_reader_accepts(log.read_text(encoding="utf-8"), version)
+        text = log.read_text(encoding="utf-8")
+        record = log.with_name("post_release.json")
+        if record.is_file():
+            followup = evidence.load(record).get("followup_log", {}).get("path")
+            if followup:
+                followup_path = log.with_name(followup)
+                self.assertTrue(followup_path.is_file(), "发布后记录声明的 followup.log 必须存在")
+                text += followup_path.read_text(encoding="utf-8")
+        self._assert_reader_accepts(text, version)
 
 
 if __name__ == "__main__":

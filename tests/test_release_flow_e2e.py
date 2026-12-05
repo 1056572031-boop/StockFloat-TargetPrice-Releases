@@ -28,7 +28,7 @@ from tools import release_resume  # noqa: E402
 from tools import release_state  # noqa: E402
 
 
-PRODUCTION_BUILD_RELEASE_SHA256 = "d1e20fec4aaaa0ef5c2b6c5af0f18cb8025a55c24a054b15a93fd1a97287030e"
+PRODUCTION_BUILD_RELEASE_SHA256 = "8002b7d89a2c93328818428f9bb8b60f841fef2b4067062381705f57906ddc23"
 
 
 def _ignore_copy(_directory: str, names: list[str]) -> set[str]:

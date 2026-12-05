@@ -6,6 +6,8 @@ import unittest
 import targets
 from sf_constants import TARGET_DIR_ABOVE, TARGET_DIR_BELOW
 
+from tests._base import SFCase
+
 TZ = datetime.timezone(datetime.timedelta(hours=8))
 
 
@@ -127,6 +129,19 @@ class TestEvaluateTick(unittest.TestCase):
         out, fired = targets.evaluate_tick(alerts, 1400, now=NOW)
         self.assertEqual(fired, [])
         self.assertEqual(out[0]["state"], targets.STATE_PENDING)
+
+
+class NotificationEventExpiryTests(SFCase):
+    def test_event_expires_at_clear_time_and_rejects_noncanonical_dates(self):
+        event = {"id": "fixture", "session_date": "2026-09-07"}
+        self.assertFalse(targets.notification_event_expired(event, _bj(2026, 9, 7, 15, 0, 29)))
+        self.assertTrue(targets.notification_event_expired(event, _bj(2026, 9, 7, 15, 0, 30)))
+        self.assertTrue(targets.notification_event_expired(event, _bj(2026, 9, 8, 9, 30)))
+        for value in (None, "", "2026-9-7", "2026-02-30"):
+            with self.subTest(value=value):
+                self.assertTrue(targets.notification_event_expired({"id": "fixture", "session_date": value}, NOW))
+    def test_non_mapping_event_is_expired(self):
+        self.assertTrue(targets.notification_event_expired(None, NOW))
 
 
 class TestEffectWindow(unittest.TestCase):

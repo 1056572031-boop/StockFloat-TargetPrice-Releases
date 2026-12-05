@@ -223,8 +223,13 @@ fi
 
 # 2026-11-27：质量记录与真实发布基线已经先完成结构校验；从这里开始创建本轮 source_open
 # 状态和 immutable anchor。它位于前置核验/公开快照之前，使失败 receipt 能绑定本轮身份；
-# local-only 不创建发布状态，publish-prepared 复用既有候选状态，prepare-only 走同一 source_open 初始化。
-if [ "$LOCAL_ONLY" -eq 0 ] && [ "$USE_PREPARED" -eq 0 ]; then
+# local-only 不创建发布状态，publish-prepared 复用既有候选状态。
+# 候选在公开快照后、冻结前失败时，状态会停在 source_qualified；同源重试必须保留它，
+# 不能再调用只接受 source_open 的 prepare-open 覆盖或拒绝该状态。
+if [ "$LOCAL_ONLY" -eq 0 ] && [ "$USE_PREPARED" -eq 0 ] && [ -f "$RELEASE_STATE" ] \
+  && "$VENV_PY" tools/release_state.py validate --root "$PROJ" --state "$RELEASE_STATE" --stage source_qualified >/dev/null; then
+  echo "== 复用同源 source_qualified 候选状态，继续冻结候选 =="
+elif [ "$LOCAL_ONLY" -eq 0 ] && [ "$USE_PREPARED" -eq 0 ]; then
   "$VENV_PY" tools/release_state.py prepare-open --root "$PROJ" --state "$RELEASE_STATE" \
     --version "$VERSION" --baseline "$SF_RELEASE_BASELINE" \
     || { echo "!! 本轮发布 anchor/state 初始化失败，拒绝进入前置核验" >&2; exit 1; }
@@ -232,9 +237,9 @@ fi
 if [ "$LOCAL_ONLY" -eq 0 ]; then
   "$VENV_PY" tools/release_session.py hold-lock --root "$PROJ" --state "$RELEASE_STATE" >/tmp/skyrocket-release-session.$$.log 2>&1 &
   SESSION_LOCK_PID=$!
-  # `ps -o lstart=` 的前导空格若原样保存，release_session.py 读回时会 strip，
-  # stop-helper 因启动时刻不相等拒绝停锁，EXIT trap 随后的 wait 会永久卡住发布。
-  SESSION_LOCK_STARTED="$(ps -p "$SESSION_LOCK_PID" -o lstart= 2>/dev/null | xargs)"
+  # `ps -o lstart=` 的前导空格需要去掉，但日期为个位数时 Dec 和日号之间的双空格
+  # 必须保留；否则 stop-helper 的逐字身份核验拒绝停止 helper，EXIT trap 随后的 wait 会永久卡住发布。
+  SESSION_LOCK_STARTED="$(ps -p "$SESSION_LOCK_PID" -o lstart= 2>/dev/null | "$VENV_PY" -c 'import sys; print(sys.stdin.read().strip())')"
   sleep 0.1
   if ! kill -0 "$SESSION_LOCK_PID" 2>/dev/null || [ -z "$SESSION_LOCK_STARTED" ]; then
     cat "/tmp/skyrocket-release-session.$$.log" >&2 || true

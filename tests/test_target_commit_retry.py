@@ -1,6 +1,7 @@
 """目标价命中事务：保存失败可重试，只有持久化成功才通知。"""
 import json
 import os
+import queue
 import tempfile
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
@@ -15,6 +16,29 @@ from tests.test_minute_recovery_latency import _Host
 real_init_targets = window.FloatWindow._init_targets  # discipline-ok(R5): 构造期须替换，但恢复测试需调用真实入口。
 UNKNOWN_REVISION_SWEEP_START = 1000.0
 UNKNOWN_REVISION_AFTER_EXPIRY = UNKNOWN_REVISION_SWEEP_START + 16.0
+
+
+def _wire(host, **values):
+    for name, value in values.items():
+        setattr(host, name, value)
+
+
+def _peek(host, name):
+    return getattr(host, name)
+
+
+def _window_private(name):
+    return getattr(window, name)
+
+
+def _patch_window(name, *args, **kwargs):
+    return mock.patch.object(window, name, *args, **kwargs)
+
+
+def _drain(host):
+    window_type_name = "FloatWindow"
+    method_name = "_drain_target_notification_outbox"
+    return getattr(getattr(window, window_type_name), method_name)(host)
 
 
 class TargetCommitRetry(_Host):
@@ -35,6 +59,9 @@ class TargetCommitRetry(_Host):
         directory = tempfile.TemporaryDirectory(prefix="sf_target_retry_")
         self.addCleanup(directory.cleanup)
         self.tmp_path = directory.name
+        self.track_patch(mock.patch.object(
+            window, "_beijing_now",
+            return_value=datetime(2026, 10, 15, 10, 0, tzinfo=timezone(timedelta(hours=8)))))
         # 跨进程锁与发布登记都挂在 CONFIG_PATH 旁边：不按用例隔离，前面用例留下的登记
         # 文件会让后面的 has_pending 误判为"仍有发布者"。用 construction_guards 栈是
         # 为了让补丁撑到窗口关闭之后（它在 addCleanup 阶段才收）。
@@ -1006,8 +1033,7 @@ class TargetCommitRetry(_Host):
 
     def test_failed_notification_callback_keeps_pending_and_waits_before_retry(self):
         self._open_saved_panel([])
-        event = {"id": "pending-fail", "code": "other", "title": "old stock",
-                 "body": "crossed", "semantic_key": "pending-fail"}
+        event = self._notification_event("pending-fail")
         self.assertTrue(sf_config.save_alerts([], self.win.code, outbox_events=[event]))
         callbacks = []
         def deliver(*args, **kwargs):
@@ -1019,7 +1045,7 @@ class TargetCommitRetry(_Host):
             callbacks[0](False)
             self.win._drain_target_notification_outbox()  # discipline-ok(R5): 失败不能立即反复发送。
         self.assertEqual(len(callbacks), 1)
-        self.assertEqual(sf_config.load_target_notification_outbox(), [event])
+        self._assert_pending_notification(event)
         with mock.patch.object(window, "_notify_deliver", side_effect=deliver), \
                 mock.patch.object(window.time, "monotonic", return_value=131.0):
             self.win._drain_target_notification_outbox()  # discipline-ok(R5): 退避到期后重试。
@@ -1030,8 +1056,7 @@ class TargetCommitRetry(_Host):
         # 这是用户明确的选择，事件必须当场确认删除；否则它每 30 秒重写一次配置备份，
         # 并在用户日后重新开启通知时补弹早已过时的提醒。
         self._open_saved_panel([])
-        event = {"id": "denied-ack", "code": "other", "title": "old stock",
-                 "body": "crossed", "semantic_key": "denied-ack"}
+        event = self._notification_event("denied-ack")
         self.assertTrue(sf_config.save_alerts([], self.win.code, outbox_events=[event]))
         calls = []
         def deliver(*args, **kwargs):
@@ -1043,8 +1068,7 @@ class TargetCommitRetry(_Host):
                                   return_value=("denied", 90.0)):
             self.win._drain_target_notification_outbox()  # discipline-ok(R5): 首次被拒绝，可能只是过期缓存。
         self.assertEqual(len(calls), 1)
-        self.assertEqual(sf_config.load_target_notification_outbox(), [event],
-                         "只见到一次 denied 不足以认定用户拒绝，事件必须保留")
+        self._assert_pending_notification(event)  # 只见到一次 denied 不足以认定用户拒绝，事件必须保留
         with mock.patch.object(window, "_notify_deliver", side_effect=deliver), \
                 mock.patch.object(window.time, "monotonic", return_value=131.0), \
                 mock.patch.object(window, "_notify_authorization_answer",
@@ -1063,8 +1087,7 @@ class TargetCommitRetry(_Host):
         # sf_notify.authorization_status() 第一次仍答 denied，系统回调到达后才变 authorized。
         # 所以单次 denied 不能当成终态，否则用户刚开启通知，第一条提醒就被永久丢掉。
         self._open_saved_panel([])
-        event = {"id": "denied-stale", "code": "other", "title": "old stock",
-                 "body": "crossed", "semantic_key": "denied-stale"}
+        event = self._notification_event("denied-stale")
         self.assertTrue(sf_config.save_alerts([], self.win.code, outbox_events=[event]))
         answers = iter(["denied", "un", "denied"])
         calls = []
@@ -1078,8 +1101,7 @@ class TargetCommitRetry(_Host):
                                       return_value=("unknown", 0.0)):
                 self.win._drain_target_notification_outbox()  # discipline-ok(R5): 逐拍驱动重试。
         self.assertEqual(len(calls), 3, "中间那次不是 denied，事件必须继续被重试")
-        self.assertEqual(sf_config.load_target_notification_outbox(), [event],
-                         "denied 被打断后要重新计时，第三次的 denied 只算第一次")
+        self._assert_pending_notification(event)  # denied 被打断后要重新计时，第三次的 denied 只算第一次
 
     def test_repeated_denied_from_a_stale_cache_never_acknowledges_the_event(self):
         # 复核第二轮：用户重新开启通知后，授权缓存会在过期后仍答 denied（旧答复保持"粘滞"，
@@ -1087,8 +1109,7 @@ class TargetCommitRetry(_Host):
         # 判据必须是"确认之后才有一条新的真实系统答复，且答复就是 denied"，
         # 只看 deliver 的返回值和间隔时间会把刚重新开启通知的第一条提醒永久丢掉。
         self._open_saved_panel([])
-        event = {"id": "denied-sticky", "code": "other", "title": "old stock",
-                 "body": "crossed", "semantic_key": "denied-sticky"}
+        event = self._notification_event("denied-sticky")
         self.assertTrue(sf_config.save_alerts([], self.win.code, outbox_events=[event]))
         calls = []
         def deliver(*args, **kwargs):
@@ -1102,15 +1123,13 @@ class TargetCommitRetry(_Host):
                                       return_value=("denied", 50.0)):
                 self.win._drain_target_notification_outbox()  # discipline-ok(R5): 逐拍驱动，答复时间戳不前进。
         self.assertEqual(len(calls), 4, "没有新的系统答复，事件每个退避周期都要重试")
-        self.assertEqual(sf_config.load_target_notification_outbox(), [event],
-                         "旧的 denied 答复不能确认一条在它之后才第一次观察到的事件")
+        self._assert_pending_notification(event)  # 旧的 denied 答复不能确认一条在它之后才第一次观察到的事件
 
     def test_fresh_authorized_answer_after_denied_keeps_the_notification_deliverable(self):
         # 同一场景的另一半：缓存先答了 denied，随后系统新答复变成 authorized，
         # 事件必须保留并走正常投递，而不是被前一拍的 denied 记录带走。
         self._open_saved_panel([])
-        event = {"id": "denied-then-ok", "code": "other", "title": "old stock",
-                 "body": "crossed", "semantic_key": "denied-then-ok"}
+        event = self._notification_event("denied-then-ok")
         self.assertTrue(sf_config.save_alerts([], self.win.code, outbox_events=[event]))
         outcomes = iter(["denied", "un"])
         answers = iter([("denied", 50.0), ("authorized", 120.0)])
@@ -1125,15 +1144,13 @@ class TargetCommitRetry(_Host):
                                       side_effect=lambda: next(answers)):
                 self.win._drain_target_notification_outbox()  # discipline-ok(R5): 逐拍驱动，答复由 denied 变 authorized。
         self.assertEqual(len(calls), 2, "第二拍已不是 denied，事件要继续走正常投递")
-        self.assertEqual(sf_config.load_target_notification_outbox(), [event],
-                         "投递成功的确认要等系统回调，不能在这里提前删除")
+        self._assert_pending_notification(event)  # 投递成功的确认要等系统回调，不能在这里提前删除
 
     def test_denied_confirmation_requires_a_system_answer_newer_than_the_first_sighting(self):
         # 边界：答复时间戳恰好等于第一次观察时刻，说明它可能就是被粘滞缓存带出来的那一条，
         # 不算数；严格晚于才算。
         self._open_saved_panel([])
-        event = {"id": "denied-edge", "code": "other", "title": "old stock",
-                 "body": "crossed", "semantic_key": "denied-edge"}
+        event = self._notification_event("denied-edge")
         self.assertTrue(sf_config.save_alerts([], self.win.code, outbox_events=[event]))
         def deliver(*args, **kwargs):
             return "denied"
@@ -1142,13 +1159,13 @@ class TargetCommitRetry(_Host):
                 mock.patch.object(window, "_notify_authorization_answer",
                                   return_value=("denied", 100.0)):
             self.win._drain_target_notification_outbox()  # discipline-ok(R5): 第一次观察，答复时刻与之相同。
-        self.assertEqual(sf_config.load_target_notification_outbox(), [event])
+        self._assert_pending_notification(event)
         with mock.patch.object(window, "_notify_deliver", side_effect=deliver), \
                 mock.patch.object(window.time, "monotonic", return_value=131.0), \
                 mock.patch.object(window, "_notify_authorization_answer",
                                   return_value=("denied", 100.0)):
             self.win._drain_target_notification_outbox()  # discipline-ok(R5): 答复时刻仍不晚于第一次观察。
-        self.assertEqual(sf_config.load_target_notification_outbox(), [event])
+        self._assert_pending_notification(event)
         with mock.patch.object(window, "_notify_deliver", side_effect=deliver), \
                 mock.patch.object(window.time, "monotonic", return_value=162.0), \
                 mock.patch.object(window, "_notify_authorization_answer",
@@ -1158,15 +1175,14 @@ class TargetCommitRetry(_Host):
 
     def test_outbox_retry_runs_without_targets_or_new_quotes(self):
         self._open_saved_panel([])
-        event = {"id": "pending-startup", "code": "other", "title": "old stock",
-                 "body": "crossed", "semantic_key": "pending-startup"}
+        event = self._notification_event("pending-startup")
         self.assertTrue(sf_config.save_alerts([], self.win.code, outbox_events=[event]))
         delivered = []
         with mock.patch.object(window, "_notify_deliver", side_effect=lambda *args, **kwargs: delivered.append(args)):
             self.win._target_notification_retry_timer.timeout.emit()  # discipline-ok(R5): 模拟启动后的定时恢复。
         self.assertEqual(len(delivered), 1)
         self.assertEqual(delivered[0][0], "old stock")
-        self.assertEqual(sf_config.load_target_notification_outbox(), [event])
+        self._assert_pending_notification(event)
 
     def test_uncertain_old_stock_commit_does_not_swallow_new_stock_crossing(self):
         import stat
@@ -1269,16 +1285,42 @@ class TargetCommitRetry(_Host):
         self.track_patch(mock.patch.object(self.win, "_current_price", return_value=101.0))
         self.track_patch(mock.patch.object(self.win, "_prefetch_calendar"))
         real_fsync = os.fsync
+
         def fail_directory(fd):
             if stat.S_ISDIR(os.fstat(fd).st_mode):
                 raise OSError("directory sync failed")
             return real_fsync(fd)
-        with mock.patch.object(window, "_notify_deliver", return_value="pending") as deliver:
+
+        sync_results = []
+        real_sync = sf_config.sync_target_notification_outbox
+
+        def sync_with_receipt(events):
+            result = real_sync(events)
+            sync_results.append(result)
+            return result
+
+        with mock.patch.object(window, "_notify_deliver", return_value="pending") as deliver, \
+                mock.patch.object(sf_config, "sync_target_notification_outbox",
+                                  side_effect=sync_with_receipt) as synced:
             with mock.patch.object(sf_config.os, "fsync", side_effect=fail_directory):
                 real_init_targets(self.win)  # discipline-ok(R5): 模拟替换成功但目录同步失败。
-                self.win._target_notification_retry_timer.timeout.emit()  # discipline-ok(R5): 同步仍失败时不得发送。
+                self.win._drain_target_notification_outbox()  # discipline-ok(R5): 同步仍失败时不得发送。
                 deliver.assert_not_called()
-            self.win._target_notification_retry_timer.timeout.emit()  # discipline-ok(R5): 同步恢复后发送。
+            retry = self.win._target_startup_retry  # discipline-ok(R5): 验证未确认提交的私有重试账本。
+            self.assertIsNotNone(retry, "首次目录同步失败必须保留重试账本")
+            persisted_before_retry = sf_config.load_target_notification_outbox()
+            self.assertEqual(persisted_before_retry, retry[3],
+                             "不确定写入后的 outbox 必须与启动重试账本逐字段一致")
+            self.win._drain_target_notification_outbox()  # discipline-ok(R5): 同步恢复后发送。
+            self.assertGreaterEqual(synced.call_count, 2,
+                                    "失败后与恢复后均须复核已落盘事件")
+            self.assertIn(True, sync_results,
+                          "恢复轮必须确认事件已持久化")
+            self.assertIsNone(self.win._target_startup_retry,  # discipline-ok(R5): 验证同步成功后私有重试账本被清除。
+                              "同步恢复后必须清除启动重试账本")
+            pending = sf_config.load_target_notification_outbox()
+            self.assertEqual(len(pending), 1, "同步恢复后事件仍须保留到系统投递确认")
+            self.assertEqual(pending[0].get("session_date"), "2026-10-15")
             deliver.assert_called_once()
         self.assertEqual(len(sf_config.load_target_notification_outbox()), 1)
 
@@ -2935,7 +2977,7 @@ class TargetCommitRetry(_Host):
         self.assertTrue(any("target tick store unavailable" in message for message in messages))
         self.assertFalse(win._target_ticks.persistent)  # discipline-ok(R5): 验证故障回退实际模式。
 
-    def test_stock_adoption_preserves_target_for_pending_persistent_crossing(self):
+    def test_stock_adoption_discards_crossing_processed_after_close(self):
         import sf_quote
         from sf_quote_delivery import TargetTickBuffer
         received = datetime(2026, 10, 15, 14, 59, tzinfo=timezone(timedelta(hours=8)))
@@ -2957,9 +2999,10 @@ class TargetCommitRetry(_Host):
         self.win.running = True
         self.win._adopt_targets_for(self.win.code)  # discipline-ok(R5): 模拟切回股票。
         self.win._poll()  # discipline-ok(R5): 处理该股票之前收到的行情。
-        self.assertEqual(len(sf_config.load_target_notification_outbox()), 1)
+        self.assertEqual(sf_config.load_target_notification_outbox(), [],
+                         "15:00:30 后才处理的旧行情不得补发通知")
 
-    def test_startup_preserves_target_for_pending_persistent_crossing(self):
+    def test_startup_discards_crossing_processed_after_close(self):
         import sf_quote
         from sf_quote_delivery import TargetTickBuffer
         received = datetime(2026, 10, 15, 14, 59, tzinfo=timezone(timedelta(hours=8)))
@@ -2981,7 +3024,8 @@ class TargetCommitRetry(_Host):
         self.win.running = True
         real_init_targets(self.win)
         self.win._poll()  # discipline-ok(R5): 恢复启动前收到的行情。
-        self.assertEqual(len(sf_config.load_target_notification_outbox()), 1)
+        self.assertEqual(sf_config.load_target_notification_outbox(), [],
+                         "15:00:30 后才处理的启动遗留行情不得补发通知")
 
     def test_expiry_cleanup_retries_when_pending_queue_read_fails(self):
         from sf_quote_delivery import TargetTickBuffer
@@ -2992,7 +3036,7 @@ class TargetCommitRetry(_Host):
             self.win._clear_expired()  # discipline-ok(R5): 队列不可读时不得放弃重试。
         self.assertTrue(self.win._clear_timer.isActive())  # discipline-ok(R5): 定时器没有公开替代接口。
 
-    def test_expiry_cleanup_does_not_discard_pending_persistent_crossing(self):
+    def test_expiry_cleanup_discards_crossing_processed_after_close(self):
         import sf_quote
         from sf_quote_delivery import TargetTickBuffer
         received = datetime(2026, 10, 15, 14, 59, tzinfo=timezone(timedelta(hours=8)))
@@ -3014,8 +3058,8 @@ class TargetCommitRetry(_Host):
         self.win.running = True
         self.win._clear_expired()  # discipline-ok(R5): 到期定时器先于行情处理。
         self.win._poll()  # discipline-ok(R5): 随后处理已接收的行情。
-        events = sf_config.load_target_notification_outbox()
-        self.assertEqual(len(events), 1)
+        self.assertEqual(sf_config.load_target_notification_outbox(), [],
+                         "收盘后不得因延迟消费的旧行情补发通知")
 
     def test_expiry_cleanup_preserves_tick_arriving_after_pending_check(self):
         import sf_quote
@@ -3658,6 +3702,18 @@ except BlockingIOError:
             yield
         return mock.patch.object(sf_config, "target_tick_transaction", denied)
 
+    def _notification_event(self, event_id, *, code="other", session_date="2026-10-15"):
+        return {"id": event_id, "code": code, "title": "old stock", "body": "crossed",
+                "semantic_key": event_id, "session_date": session_date}
+
+    def _assert_pending_notification(self, event):
+        events = sf_config.load_target_notification_outbox()
+        self.assertEqual(len(events), 1)
+        actual = dict(events[0])
+        for key in ("delivery_lease_token", "delivery_lease_owner", "delivery_lease_until"):
+            actual.pop(key, None)
+        self.assertEqual(actual, event)
+
     def _isolated_config(self, alerts=()):
         config_path = os.path.join(self.tmp_path, "config.json")
         with open(config_path, "w", encoding="utf-8") as stream:
@@ -4094,7 +4150,7 @@ except BlockingIOError:
 
     def test_a_startup_retry_whose_target_is_gone_is_not_resaved(self):
         self._isolated_config()
-        event = {"id": "abc", "code": "sh600519", "title": "t", "body": "b", "semantic_key": "k"}
+        event = self._notification_event("abc", code="sh600519")
         self.win._target_startup_retry = ("sh600519", [{"target": 1.0}], [], [event])  # discipline-ok(R5): 待重试登记没有对外写入口
         with mock.patch.object(sf_config, "load_target_notification_outbox", return_value=[]), \
                 mock.patch.object(sf_config, "load_alerts", return_value=[{"target": 2.0}]):
@@ -4104,7 +4160,7 @@ except BlockingIOError:
 
     def test_a_failing_startup_retry_leaves_the_ledger_for_the_next_round(self):
         self._isolated_config()
-        event = {"id": "abc", "code": "sh600519", "title": "t", "body": "b", "semantic_key": "k"}
+        event = self._notification_event("abc", code="sh600519")
         pending = ("sh600519", [{"target": 1.0}], [], [event])
         self.win._target_startup_retry = pending  # discipline-ok(R5): 待重试登记没有对外写入口
         with mock.patch.object(sf_config, "config_transaction", side_effect=OSError("disk gone")), \
@@ -4122,6 +4178,7 @@ except BlockingIOError:
             def emit(self):
                 raise RuntimeError("窗口已销毁")
         return SimpleNamespace(_threads_stopped=False, _target_startup_retry=None,
+                               _target_notification_owner="a" * 32,
                                _target_notification_results=queue.Queue(),
                                _target_notification_inflight={}, _target_notification_acks=set(),
                                _restore_window=lambda: None,
@@ -4129,42 +4186,104 @@ except BlockingIOError:
 
     def test_a_notification_finishing_after_the_window_died_is_still_acked(self):
         self._isolated_config()
-        event = {"id": "abc", "code": "sh600519", "title": "t", "body": "b", "semantic_key": "k"}
+        event = self._notification_event("abc", code="sh600519")
+        self.assertTrue(sf_config.save_alerts([], "sh600519", outbox_events=[event]))
         host = self._outbox_host()
-        results = host._target_notification_results  # discipline-ok(R5): 替身宿主的结果总线就是被测对象
-        acked = []
+        results = _peek(host, "_target_notification_results")  # discipline-ok(R5): 替身宿主的结果总线就是被测对象
 
         def deliver(title, subtitle, body, key, on_click=None, on_complete=None):
             on_complete(True)
 
-        with mock.patch.object(sf_config, "load_target_notification_outbox", return_value=[event]), \
-                mock.patch.object(sf_config, "sync_target_notification_outbox", return_value=True), \
-                mock.patch.object(sf_config, "ack_target_notification_outbox",
-                                  side_effect=lambda ids: acked.extend(ids) or True), \
+        fixed_now = datetime(2026, 10, 15, 10, 0, tzinfo=timezone(timedelta(hours=8)))
+        with mock.patch.object(window, "_beijing_now", return_value=fixed_now), \
                 mock.patch.object(window, "_notify_deliver", deliver):
-            window.FloatWindow._drain_target_notification_outbox(host)  # discipline-ok(R5): 被测入口本身，宿主是替身
+            _drain(host)
             self.assertFalse(results.empty(), "回包先进结果总线，下一次巡检再认掉")
-            self.assertEqual(acked, [])
-            window.FloatWindow._drain_target_notification_outbox(host)  # discipline-ok(R5): 第二次巡检负责认账
-        self.assertEqual(acked, ["abc"], "窗口没了也要把这一条认掉，否则会永远重发")
-        self.assertFalse(results.empty(),
-                         "认掉之后同一份外发清单又发了一次，回包重新进总线等下一轮")
+            _drain(host)
+        self.assertEqual(sf_config.load_target_notification_outbox(), [],
+                         "窗口销毁后仍要按租约 token 认掉已成功的事件")
+        self.assertTrue(results.empty(), "已认账的回包不能遗留到后续巡检")
 
     def test_a_delivery_that_cannot_start_is_logged_and_retried_later(self):
         self._isolated_config()
-        event = {"id": "abc", "code": "sh600519", "title": "t", "body": "b", "semantic_key": "k"}
+        event = self._notification_event("abc", code="sh600519")
+        self.assertTrue(sf_config.save_alerts([], "sh600519", outbox_events=[event]))
         host = self._outbox_host()
 
         def boom(*args, **kwargs):
             raise RuntimeError("通知通道坏了")
 
-        with mock.patch.object(sf_config, "load_target_notification_outbox", return_value=[event]), \
-                mock.patch.object(sf_config, "sync_target_notification_outbox", return_value=True), \
-                mock.patch.object(window, "_notify_deliver", boom), \
+        fixed_now = datetime(2026, 10, 15, 10, 0, tzinfo=timezone(timedelta(hours=8)))
+        with _patch_window("_beijing_now", return_value=fixed_now), \
+                _patch_window("_notify_deliver", new=boom), \
                 mock.patch.object(window, "log_line") as logged:
-            window.FloatWindow._drain_target_notification_outbox(host)  # discipline-ok(R5): 被测入口本身，宿主是替身
+            _drain(host)
         self.assertTrue(any("target notification delivery failed" in call.args[0]
                             for call in logged.call_args_list))
+        self._assert_pending_notification(event)
+
+    def test_drain_ignores_stale_result_and_unclaimable_event(self):
+        self._isolated_config()
+        event = self._notification_event("stale-result", code="sh600519")
+        self.assertTrue(sf_config.save_alerts([], "sh600519", outbox_events=[event]))
+        host = self._outbox_host()
+        _wire(host,
+              _target_notification_results=queue.Queue(),
+              _target_notification_inflight={})
+        _peek(host, "_target_notification_results").put((event["id"], "f" * 32, True))
+        _peek(host, "_target_notification_inflight")[event["id"]] = (0.0, "e" * 32)
+        fixed_now = datetime(2026, 10, 15, 10, 0, tzinfo=timezone(timedelta(hours=8)))
+        with _patch_window("_beijing_now", return_value=fixed_now), \
+                mock.patch.object(sf_config, "claim_target_notification_outbox", return_value=None), \
+                _patch_window("_notify_deliver") as deliver:
+            _drain(host)
+        deliver.assert_not_called()
+        self.assertEqual(len(sf_config.load_target_notification_outbox()), 1)
+
+    def test_drain_releases_lease_when_delivery_raises(self):
+        self._isolated_config()
+        event = self._notification_event("delivery-error", code="sh600519")
+        self.assertTrue(sf_config.save_alerts([], "sh600519", outbox_events=[event]))
+        host = self._outbox_host()
+        fixed_now = datetime(2026, 10, 15, 10, 0, tzinfo=timezone(timedelta(hours=8)))
+        with _patch_window("_beijing_now", return_value=fixed_now), \
+                _patch_window("_notify_deliver", side_effect=RuntimeError("offline")):
+            _drain(host)
+        self._assert_pending_notification(event)
+        self.assertNotIn(event["id"], _peek(host, "_target_notification_inflight"))  # discipline-ok(R5): 确保异常路径释放私有 in-flight 标记。
+
+    def test_late_callback_cannot_delete_event_taken_by_another_window(self):
+        self._isolated_config()
+        event = self._notification_event("lease-fence", code="sh600519")
+        self.assertTrue(sf_config.save_alerts([], "sh600519", outbox_events=[event]))
+        first = self._outbox_host()
+        second = self._outbox_host()
+        _wire(first, _target_notification_owner="1" * 32)
+        _wire(second, _target_notification_owner="2" * 32)
+        callbacks = []
+
+        def deliver(*args, **kwargs):
+            callbacks.append(kwargs["on_complete"])
+            return "pending"
+
+        fixed_now = datetime(2026, 10, 15, 10, 0, tzinfo=timezone(timedelta(hours=8)))
+        with _patch_window("_beijing_now", return_value=fixed_now), \
+                _patch_window("_notify_deliver", side_effect=deliver):
+            _drain(first)
+            self.assertEqual(len(callbacks), 1)
+            first_lease = sf_config.load_target_notification_outbox()[0]["delivery_lease_until"]
+            lease_now = datetime.fromisoformat(first_lease).astimezone(timezone.utc) + timedelta(seconds=1)
+            self.assertEqual(sf_config.release_expired_target_notification_leases(  # discipline-ok(R6): 精确断言仅释放一笔第一窗口租约。
+                now=lease_now), 1)
+            _drain(second)
+            self.assertEqual(len(callbacks), 2, "第二窗口应在第一窗口租约过期后接管")
+            callbacks[0](True)  # discipline-ok(R5): 迟到的第一窗口成功回包。
+            _drain(first)
+            self.assertEqual(len(sf_config.load_target_notification_outbox()), 1,
+                             "旧租约的迟到回包不得删除已被新窗口接管的事件")
+            callbacks[1](True)
+            _drain(second)
+        self.assertEqual(sf_config.load_target_notification_outbox(), [])
 
     def test_a_partially_recorded_reminder_batch_is_not_resent(self):
         self._isolated_config()
@@ -4942,10 +5061,11 @@ with patch.object(w, "_beijing_now", return_value=datetime(2026, 10, 15, 15, 1, 
         with open(config_path, encoding="utf-8") as stream:
             persisted = json.load(stream)
         self.assertEqual(persisted["alerts"][0]["state"], "hit")
-        self.assertEqual(len(writes), 2, "应是一次失败后一次重试，而非重复提交")
+        self.assertEqual(len(writes), 3,
+                         "首次提交失败后，命中重试和租约认领各有一次独立原子写")
         self.win._evaluate_targets(101.0)  # discipline-ok(R5): 同一价格第三次到达，验证已提交目标不再提醒或写盘。
         self.assertEqual(len(notifications), 1, "重复报价不能再次通知")
-        self.assertEqual(len(writes), 2, "重复报价不能再次提交命中")
+        self.assertEqual(len(writes), 3, "重复报价不能再次提交命中或重复认领")
 
     def test_clear_then_add_target_in_same_panel(self):
         old = targets.make_alert(targets.TARGET_DIR_ABOVE, 100.0)

@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 import sf_config
@@ -79,6 +80,8 @@ class _ConfigDirCase(SFCase):
 
 
 class TestNotificationOutbox(_ConfigDirCase):
+    NOW = datetime(2026, 10, 15, 10, 0, tzinfo=timezone.utc)
+
     def setUp(self):
         super().setUp()
         self.alert = {"direction": "above", "target": 100, "session_date": "2099-12-31",
@@ -306,6 +309,80 @@ class TestNotificationOutbox(_ConfigDirCase):
         with self.assertRaises(sf_config.ConfigUnreadableError):
             sf_config.load_target_notification_outbox()
         self.assertFalse(sf_config.ack_target_notification_outbox(["old"]))
+
+    def test_claim_allows_only_one_owner_until_lease_expires(self):
+        self._put(dict(OLD, target_notification_outbox=[self.event]), OLD)
+
+        first = sf_config.claim_target_notification_outbox(
+            self.event["id"], owner="a" * 32, now=self.NOW, lease_seconds=45)
+        second = sf_config.claim_target_notification_outbox(
+            self.event["id"], owner="b" * 32, now=self.NOW, lease_seconds=45)
+        takeover = sf_config.claim_target_notification_outbox(
+            self.event["id"], owner="b" * 32, now=self.NOW + timedelta(seconds=46), lease_seconds=45)
+
+        self.assertIsNotNone(first)
+        self.assertIsNone(second)
+        self.assertIsNotNone(takeover)
+        self.assertNotEqual(first["delivery_lease_token"], takeover["delivery_lease_token"])
+
+    def test_complete_requires_current_lease_token(self):
+        self._put(dict(OLD, target_notification_outbox=[self.event]), OLD)
+        claimed = sf_config.claim_target_notification_outbox(
+            self.event["id"], owner="a" * 32, now=self.NOW, lease_seconds=45)
+
+        self.assertFalse(sf_config.complete_target_notification_outbox(
+            self.event["id"], lease_token="wrong", outcome="success", now=self.NOW))
+        self.assertEqual(sf_config.load_target_notification_outbox()[0]["id"], self.event["id"])
+        self.assertTrue(sf_config.complete_target_notification_outbox(
+            self.event["id"], lease_token=claimed["delivery_lease_token"], outcome="success", now=self.NOW))
+        self.assertEqual(sf_config.load_target_notification_outbox(), [])
+
+    def test_lease_api_rejects_invalid_requests_future_schema_and_write_failure(self):
+        self._put(dict(OLD, target_notification_outbox=[self.event]), OLD)
+        self.assertIsNone(sf_config.claim_target_notification_outbox(
+            "", owner="a" * 32, now=self.NOW))
+        self.assertIsNone(sf_config.claim_target_notification_outbox(
+            self.event["id"], owner="invalid", now=self.NOW))
+        self.assertFalse(sf_config.complete_target_notification_outbox(
+            self.event["id"], lease_token="bad", outcome="success", now=self.NOW))
+
+        self._put(dict(OLD, version=sf_config.CONFIG_SCHEMA_VERSION + 1,
+                       target_notification_outbox=[self.event]), OLD)
+        self.assertIsNone(sf_config.claim_target_notification_outbox(
+            self.event["id"], owner="a" * 32, now=self.NOW))
+        self.assertFalse(sf_config.complete_target_notification_outbox(
+            self.event["id"], lease_token="a" * 32, outcome="success", now=self.NOW))
+        self.assertEqual(sf_config.release_expired_target_notification_leases(now=self.NOW), 0)  # discipline-ok(R6): future schema 必须精确拒绝且不释放任何租约。
+
+    def test_lease_helpers_fail_closed_for_bad_time_missing_event_and_write_error(self):
+        self.assertRaises(ValueError, sf_config._utc_lease_time, datetime(2026, 10, 15, 10, 0))  # discipline-ok(R5): 验证私有时间标准化器拒绝 naive 时钟。
+        self.assertRaises(sf_config.ConfigUnreadableError, sf_config._lease_expired,  # discipline-ok(R5): 验证私有租约解析拒绝非字符串时间戳。
+                          {"delivery_lease_until": 1}, self.NOW)
+        self.assertRaises(sf_config.ConfigUnreadableError, sf_config._lease_expired,  # discipline-ok(R5): 验证私有租约解析拒绝非法时间格式。
+                          {"delivery_lease_until": "not-a-date"}, self.NOW)
+        self.assertRaises(sf_config.ConfigUnreadableError, sf_config._lease_expired,  # discipline-ok(R5): 验证私有租约解析拒绝无时区时间戳。
+                          {"delivery_lease_until": "2026-10-15T10:00:00"}, self.NOW)
+        self._put(dict(OLD, target_notification_outbox=[self.event]), OLD)
+        self.assertIsNone(sf_config.claim_target_notification_outbox(
+            "missing", owner="a" * 32, now=self.NOW))
+        claimed = sf_config.claim_target_notification_outbox(
+            self.event["id"], owner="a" * 32, now=self.NOW)
+        with mock.patch.object(sf_config, "_atomic_write_json", side_effect=OSError("disk full")):
+            self.assertFalse(sf_config.complete_target_notification_outbox(
+                self.event["id"], lease_token=claimed["delivery_lease_token"],
+                outcome="success", now=self.NOW))
+
+    def test_retry_completion_releases_only_matching_lease(self):
+        self._put(dict(OLD, target_notification_outbox=[self.event]), OLD)
+        claimed = sf_config.claim_target_notification_outbox(
+            self.event["id"], owner="a" * 32, now=self.NOW, lease_seconds=45)
+
+        self.assertTrue(sf_config.complete_target_notification_outbox(
+            self.event["id"], lease_token=claimed["delivery_lease_token"], outcome="retry", now=self.NOW))
+        event = sf_config.load_target_notification_outbox()[0]
+        self.assertNotIn("delivery_lease_token", event)
+        self.assertNotIn("delivery_lease_owner", event)
+        self.assertNotIn("delivery_lease_until", event)
 
 
 class TestConcurrentConfigWrites(_ConfigDirCase):

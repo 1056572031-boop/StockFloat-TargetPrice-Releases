@@ -185,14 +185,16 @@ class TestReleaseEvidence(SFCase):
             quality.atomic_json(path, record)
             before_state_failure = path.read_bytes()
             state_path = root / "build" / "release-state.json"
+            relative_state = state_path.relative_to(root)
             with patch.object(tool, "evidence_dir", return_value=sessions), \
                     patch.object(tool, "write_qualification"), \
                     patch.object(quality, "source_snapshot", return_value={"fingerprint": "fp"}), \
                     patch.object(quality, "validate", return_value=[]), \
                     patch.object(quality, "artifact_token", return_value={"sha256": "artifact", "entries": 1, "kind": "directory"}), \
-                    patch.object(tool.release_state, "bind_candidate_evidence", side_effect=ValueError("state mismatch")):
+                    patch.object(tool.release_state, "bind_candidate_evidence", side_effect=ValueError("state mismatch")) as bind_state:
                 with self.assertRaisesRegex(tool.EvidenceError, "候选状态未绑定"):
-                    tool.bind(root, self.version, self.limitations(), old, app, zip_path, state_path)
+                    tool.bind(root, self.version, self.limitations(), old, app, zip_path, relative_state)
+            self.assertEqual(state_path.resolve(), bind_state.call_args.args[1])
             self.assertEqual(before_state_failure, path.read_bytes())
             with patch.object(tool, "write_qualification"), \
                     patch.object(tool, "pick_receipt", return_value=self.receipt(root / "sessions" / "bad", "true", "fp")), \

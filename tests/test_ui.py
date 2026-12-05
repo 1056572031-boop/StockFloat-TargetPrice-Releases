@@ -49,6 +49,8 @@ class TestUIInteraction(unittest.TestCase):
                          return_value=("sh600519", 100, 100, 200, "translucent")),
             patch.object(m, "save_config", lambda *a, **k: None),
             patch.object(sf_config, "save_alerts", side_effect=m.save_alerts),
+            patch.object(m, "_beijing_now", return_value=datetime.datetime(
+                2026, 10, 15, 10, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=8)))),
             patch.object(sf_quote, "http_get", _fake_http_get),
             patch.object(m, "start_icon_worker", lambda: None),
             # 私有 API / AppKit / 原生菜单不进入测试（有 try/except 兜底，这里显式隔离）
@@ -189,7 +191,8 @@ class TestUIInteraction(unittest.TestCase):
     def test_target_hit_save_failure_keeps_pending_state(self):
         """命中落盘失败时不能提前写入内存或发通知。"""
         self.win._alerts = [{"direction": "below", "target": 64.50, "state": "pending"}]
-        fired = [{"direction": "below", "target": 64.50, "text": "跌到 64.50"}]
+        fired = [{"direction": "below", "target": 64.50, "text": "跌到 64.50",
+                  "session_date": "2026-10-15"}]
         with patch.object(m, "evaluate_tick", return_value=(
                 [{"direction": "below", "target": 64.50, "state": "hit"}], fired)), \
              patch.object(m, "save_alerts", return_value=False), \
@@ -204,7 +207,8 @@ class TestUIInteraction(unittest.TestCase):
         self.win.quote = {"name": "英雄克", "code": "002837"}
         self.win._alerts = [{"direction": "below", "target": 64.50, "state": "pending",
                              "session_date": "2099-12-31"}]
-        fired = [{"direction": "below", "target": 64.50, "text": "跌到 64.50"}]
+        fired = [{"direction": "below", "target": 64.50, "text": "跌到 64.50",
+                  "session_date": "2026-10-15"}]
         import sf_config
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(sf_config, "CONFIG_PATH", os.path.join(directory, "config.json")), \
@@ -221,7 +225,8 @@ class TestUIInteraction(unittest.TestCase):
     def test_target_hit_starts_rainbow_after_successful_save(self):
         """目标价命中且状态落盘成功后，必须恢复流动彩虹；保存失败不播放。"""
         self.win._alerts = [{"direction": "below", "target": 64.50, "state": "pending"}]
-        fired = [{"direction": "below", "target": 64.50, "text": "跌到 64.50"}]
+        fired = [{"direction": "below", "target": 64.50, "text": "跌到 64.50",
+                  "session_date": "2026-10-15"}]
         with patch.object(m, "evaluate_tick", return_value=(
                 [{"direction": "below", "target": 64.50, "state": "hit"}], fired)), \
              patch.object(m, "save_alerts", return_value=True), \
@@ -232,7 +237,8 @@ class TestUIInteraction(unittest.TestCase):
 
     def test_target_hit_save_failure_does_not_start_rainbow(self):
         self.win._alerts = [{"direction": "below", "target": 64.50, "state": "pending"}]
-        fired = [{"direction": "below", "target": 64.50, "text": "跌到 64.50"}]
+        fired = [{"direction": "below", "target": 64.50, "text": "跌到 64.50",
+                  "session_date": "2026-10-15"}]
         with patch.object(m, "evaluate_tick", return_value=(
                 [{"direction": "below", "target": 64.50, "state": "hit"}], fired)), \
              patch.object(m, "save_alerts", return_value=False), \
@@ -248,7 +254,8 @@ class TestUIInteraction(unittest.TestCase):
         self.win.quote = {"name": "英雄克", "code": "002837"}
         raw = [{"direction": "below", "target": 64.50, "state": "pending",
                 "session_date": "2099-12-31"}]
-        reminder = {"direction": "below", "target": 64.50, "text": "跌到 64.50"}
+        reminder = {"direction": "below", "target": 64.50, "text": "跌到 64.50",
+                    "session_date": "2026-10-15"}
         import sf_config
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(sf_config, "CONFIG_PATH", os.path.join(directory, "config.json")), \

@@ -5,6 +5,7 @@
 绝不依赖本机时区/时钟；测试通过注入 now 参数验证判定，不触碰真实时钟。
 """
 import math
+import re
 from datetime import date, datetime, timedelta, timezone
 
 from sf_constants import TARGET_DIR_ABOVE, TARGET_DIR_BELOW
@@ -282,6 +283,7 @@ def recover_alerts(alerts, now, price, decimals=2):
             a["state"] = STATE_HIT
             op = "涨到" if a["direction"] == TARGET_DIR_ABOVE else "跌到"
             reminders.append({"direction": a["direction"], "target": a["target"],
+                              "session_date": a["session_date"],
                               "text": "已%s %s（休市/停牌期间越过）" % (
                                   op, _fmt_target(a["target"], decimals))})
         else:
@@ -322,6 +324,7 @@ def evaluate_tick(alerts, price, now=None, decimals=2):
             a["last_side"] = current_price_side(price, a["target"], a["direction"])
             op = "涨到" if a["direction"] == TARGET_DIR_ABOVE else "跌到"
             fired.append({"direction": a["direction"], "target": a["target"],
+                          "session_date": a["session_date"],
                           "price": price,
                           "text": "已%s %s（现价 %s）" % (
                               op, _fmt_target(a["target"], decimals),
@@ -396,6 +399,20 @@ def merge_alerts(desired, live, now=None):
             continue
         out.append(item)
     return out
+
+
+def notification_event_expired(event, now=None):
+    """Return whether a durable notification must never be delivered again."""
+    if not isinstance(event, dict):
+        return True
+    session_date = event.get("session_date")
+    if not isinstance(session_date, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", session_date):
+        return True
+    clear_at = _clear_dt(session_date)
+    if clear_at is None:
+        return True
+    current = _as_beijing(now) or _beijing_now()
+    return current >= clear_at
 
 
 def expired(alert, now):

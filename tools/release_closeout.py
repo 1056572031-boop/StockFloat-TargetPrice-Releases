@@ -50,6 +50,19 @@ ARCHIVE_REQUIRED_FILES = (
 )
 
 
+def _safe_archive_index_path(root: Path) -> Path:
+    relative = PurePosixPath("outputs/release-candidates/archive-index.json")
+    path = root / relative
+    current = root
+    for part in relative.parts:
+        current /= part
+        if current.is_symlink():
+            raise CloseoutError("unsafe archive index path: %s" % relative)
+    if not path.is_file():
+        raise CloseoutError("missing archive index: %s" % path)
+    return path
+
+
 def _archive_relative_path(root: Path, relative: str) -> Path:
     candidate = PurePosixPath(relative)
     if (candidate.is_absolute() or candidate.as_posix() != relative
@@ -72,7 +85,7 @@ def _archive_relative_path(root: Path, relative: str) -> Path:
 
 
 def _archive(root: Path, version: str, label: str | None = None) -> dict[str, Any]:
-    index_path = _required_file(root, root / "outputs/release-candidates/archive-index.json", "archive index")
+    index_path = _safe_archive_index_path(root)
     index = _json(index_path)
     try:
         folder_name = release_identity.archive_folder_name(version, label)
@@ -84,8 +97,30 @@ def _archive(root: Path, version: str, label: str | None = None) -> dict[str, An
                and entry["to"].startswith(folder)]
     if not entries:
         raise CloseoutError("archive index has no entries for %s" % folder_name)
+    actual_paths = [entry["to"] for entry in entries]
+    if len(actual_paths) != len(set(actual_paths)):
+        raise CloseoutError("duplicate archive evidence entries for %s" % folder_name)
     expected = {folder + template.format(version=version) for template in ARCHIVE_REQUIRED_FILES}
-    actual = {entry["to"] for entry in entries}
+    receipt_path = folder + "post_release.json"
+    receipt = _json(_archive_relative_path(root, receipt_path))
+    if receipt.get("version") != version:
+        raise CloseoutError("post_release.json is for version %r, not %s"
+                            % (receipt.get("version"), version))
+    followup = (receipt.get("followup_log") or {}).get("path")
+    if followup:
+        candidate = PurePosixPath(followup)
+        if (candidate.is_absolute() or candidate.as_posix() != followup or len(candidate.parts) != 1
+                or followup in ARCHIVE_REQUIRED_FILES):
+            raise CloseoutError("unsafe followup log path in post_release.json")
+        declared_sha = (receipt.get("followup_log") or {}).get("sha256")
+        if not isinstance(declared_sha, str) or len(declared_sha) != 64:
+            raise CloseoutError("post_release.json carries no valid followup_log.sha256")
+        followup_relative = folder + followup
+        followup_file = _archive_relative_path(root, followup_relative)
+        if _sha256(followup_file) != declared_sha:
+            raise CloseoutError("followup log hash mismatch")
+        expected.add(followup_relative)
+    actual = set(actual_paths)
     if actual != expected:
         raise CloseoutError("missing required archive evidence for %s" % folder_name)
     for entry in entries:

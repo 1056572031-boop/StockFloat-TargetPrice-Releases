@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": "2026-12-03",
+  "updated": "2026-12-06",
   "notes": {
     "口径": "台账只登记【已进入已发布产物】的缺陷。发版前人工复核与关卡当场抓到、没上线的问题不在这里，它们留在 DELIVERY_CHECKLIST.md 的版本记录里 —— 有意不留分母，避免把两类数字混成一个比率。",
     "channel": "online_user=线上用户实机反馈 / second_machine=双机(外机)验收 / installed_field=装机现场复现 / shipped_unnoticed=已上线但用户看不见或没人报 / gate_liar=关卡与度量自己说假话",
@@ -6344,6 +6344,18 @@
         "维护者走查台账契约：tests/test_quality_trend_reports.py"
       ],
       "zero_reason": null
+    },
+    {
+      "version": "1.4.123",
+      "date": "2026-12-06",
+      "reviewed": true,
+      "escapes_this_round": 0,
+      "defense_added": [
+        "完整回归与提交 hook：8839 条用例、覆盖率与同源 gate stamp 绑定最终提交 c97e5d8",
+        "目标价通知、反馈数据库恢复与反馈记录操作：tests/test_target_commit_retry.py、tests/test_feedback_outbox_recovery.py、tests/test_feedback_dialog.py 覆盖关键行为",
+        "候选前门禁：公开资料、诊断覆盖、发布特征、实际发布基线和 L3 深度安全审查分别独立核验"
+      ],
+      "zero_reason": "本轮三项内容均来自已登记或发布前发现的修复；最终完整回归、候选前审查和专项行为验证未发现新的已发布逃逸。候选、安装、OTA、线上读回和跨机验收仍未完成，不计为通过。"
     }
   ],
   "comparison_policy": {

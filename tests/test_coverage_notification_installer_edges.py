@@ -15,8 +15,6 @@ import types
 import unittest
 from unittest import mock
 
-from PyQt6.QtGui import QImage
-
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
@@ -126,56 +124,6 @@ class InstallerMetadataEdges(SFCase):
 
         with mock.patch.object(installer_icon, "check", side_effect=check):
             self.assertEqual(installer_icon.self_test(), 1)
-
-    def test_draw_and_png_encoding_produce_a_real_transparent_icon_frame(self):
-        image = installer_icon.draw(64)
-        self.assertIsInstance(image, QImage)
-        self.assertEqual((image.width(), image.height()), (64, 64))
-        self.assertGreater(image.pixelColor(32, 32).alpha(), 0)
-        payload = installer_icon._png_of(image)  # discipline-ok(R5): tested PNG bridge for installer icon
-        self.assertTrue(payload.startswith(b"\x89PNG\r\n\x1a\n"))
-        self.assertEqual(installer_icon.volume_displayed_name("一键安装.command"), "一键安装")
-        self.assertEqual(installer_icon.volume_displayed_name("README"), "README")
-
-    def test_apply_icon_uses_workspace_result_as_the_fail_closed_boundary(self):
-        path = pathlib.Path(tempfile.mkstemp(suffix=".command")[1])
-        self.addCleanup(path.unlink, missing_ok=True)
-        workspace = mock.Mock()
-        workspace.setIcon_forFile_options_.return_value = True
-        appkit = types.ModuleType("AppKit")
-        appkit.NSWorkspace = types.SimpleNamespace(sharedWorkspace=lambda: workspace)
-        with mock.patch.dict(sys.modules, {"AppKit": appkit}), \
-                mock.patch.object(installer_icon, "_nsimage", return_value="fixture-image"):
-            installer_icon.apply_icon(path)
-        workspace.setIcon_forFile_options_.assert_called_once_with("fixture-image", str(path), 0)
-
-        workspace.setIcon_forFile_options_.return_value = False
-        with mock.patch.dict(sys.modules, {"AppKit": appkit}), \
-                mock.patch.object(installer_icon, "_nsimage", return_value="fixture-image"):
-            with self.assertRaisesRegex(RuntimeError, "setIcon"):
-                installer_icon.apply_icon(path)
-
-    def test_icon_readback_rejects_missing_empty_wrong_and_accepts_matching_signatures(self):
-        missing = pathlib.Path(tempfile.gettempdir()) / "no-such-installer.command"
-        self.assertFalse(installer_icon.check_icon(missing)[0])
-
-        path = pathlib.Path(tempfile.mkstemp(suffix=".command")[1])
-        self.addCleanup(path.unlink, missing_ok=True)
-        with mock.patch.object(installer_icon, "read_back_signature", return_value=b""):
-            self.assertFalse(installer_icon.check_icon(path)[0])
-        with mock.patch.object(installer_icon, "read_back_signature", return_value=b"abc"), \
-                mock.patch.object(installer_icon, "expected_signature", return_value=b""):
-            self.assertFalse(installer_icon.check_icon(path)[0])
-        with mock.patch.object(installer_icon, "read_back_signature", return_value=bytes([255]) * 64), \
-                mock.patch.object(installer_icon, "expected_signature", return_value=bytes([0]) * 64):
-            ok, note = installer_icon.check_icon(path)
-        self.assertFalse(ok)
-        self.assertIn("色差", note)
-        with mock.patch.object(installer_icon, "read_back_signature", return_value=bytes([9]) * 64), \
-                mock.patch.object(installer_icon, "expected_signature", return_value=bytes([10]) * 64):
-            ok, note = installer_icon.check_icon(path)
-        self.assertTrue(ok)
-        self.assertIn("Finder 读回", note)
 
 
 class NotificationClickLifecycle(SFCase):

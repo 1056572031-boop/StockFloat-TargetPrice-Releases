@@ -30,7 +30,13 @@ from sf_feedback_capture import (
     CONSENT_VERSION, MAX_DESCRIPTION, package_files, read_upload_archive, validate_capture_context, validate_upload_receipt,
     verify_upload_content,
 )
-from sf_feedback_outbox import FeedbackOutbox, OutboxBusy
+from sf_feedback_outbox import (
+    FeedbackOutbox,  # noqa: F401 - public compatibility import for feedback integrations and tests.
+    FutureOutboxSchemaError,
+    OutboxBusy,
+    OutboxIncompatibleSchemaError,
+    open_or_recover,
+)
 from sf_feedback_bundle import FULL_CONSENT_VERSION, FULL_V3_CONSENT_VERSION, read_diagnostics
 from sf_feedback import utc_now
 from sf_feedback_versions import PAYLOAD_V3, is_full_payload
@@ -81,6 +87,22 @@ def _failure(phase, exc):
         if isinstance(exc, kind):
             return {"phase": phase, "category": category}
     return {"phase": phase, "category": "unexpected_error"}
+
+
+def _outbox_open_category(exc: BaseException) -> str:
+    if isinstance(exc, OutboxBusy):
+        return "outbox_busy"
+    if isinstance(exc, FutureOutboxSchemaError):
+        return "future_schema"
+    if isinstance(exc, OutboxIncompatibleSchemaError):
+        return "incompatible_schema"
+    if isinstance(exc, PermissionError):
+        return "permission"
+    if isinstance(exc, sqlite3.Error):
+        return "sqlite_error"
+    if isinstance(exc, OSError):
+        return "io"
+    return "unexpected"
 
 
 # 服务端回的错误码只收这种形状（小写字母、数字、下划线），其余一律丢弃：
@@ -241,7 +263,6 @@ _HISTORY_STATUS = {
     "locally_verified": ("待提交", True),
     "submitting": ("正在上传，稍后可重试", True),
     "response_unknown": ("等待确认，可重试", True),
-    "cancel_pending": ("撤回未完成，正在保护本机资料", True),
     "receipt_persisted": ("已收件，本机资料待清理", False),
     "cleanup_pending": ("已收件，等待本机清理", False),
     # 已清理的记录不在记录页展示（history(include_cleaned=False)），所以这里没有 cleaned。
@@ -445,13 +466,7 @@ class FeedbackHistoryDialog(_TitleDragDialog):
             label.setTextFormat(Qt.TextFormat.RichText)
             label.setWordWrap(True)
             line.addWidget(label, 1)
-            if row["status"] in ("locally_verified", "response_unknown", "cancel_pending"):
-                cancel = QToolButton(box)
-                cancel.setText("重试删除本机资料" if row["status"] == "cancel_pending" else "撤回并删除本机资料")
-                cancel.setToolTip("只删除本机尚未确认收件的资料，不删除已发送内容。")
-                cancel.clicked.connect(lambda _=False, ident=row["outbox_id"]: self._cancel_local(ident))
-                line.addWidget(cancel)
-            elif row["status"] == "receipt_persisted":
+            if row["status"] == "receipt_persisted":
                 clean = QToolButton(box)
                 clean.setText("清理")
                 clean.setToolTip("清理本机诊断资料，清理后这条记录不再显示；不会删除已收件的远端反馈。")
@@ -465,15 +480,6 @@ class FeedbackHistoryDialog(_TitleDragDialog):
         note.setObjectName("feedbackEmpty")
         note.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.rows.addWidget(note)
-
-    def _cancel_local(self, outbox_id):
-        try:
-            self.outbox.cancel_local(outbox_id)
-        except OutboxBusy:
-            log_line("feedback local cancellation skipped: record already submitted or busy", "INFO")
-        except Exception:
-            logging.getLogger(__name__).warning("feedback local cancellation failed", exc_info=True)
-        self.refresh()
 
     def _cleanup(self, outbox_id):
         try:
@@ -653,14 +659,14 @@ class FeedbackDialog(_TitleDragDialog):
         self.poll.timeout.connect(self._poll)
         self._draft_changed()
         try:
-            self.storage_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
-            self.storage_dir.chmod(0o700)
-            self.outbox = FeedbackOutbox(self.storage_dir / "outbox.sqlite3", self.storage_dir / "objects")
-            # 本进程第一次打开这个目录：此刻不可能有本进程的上传在跑，所有 submitting 都是上个进程
-            # 留下的，不必等租约过期（被杀后马上重启，旧行会一直不出现在待处理列表里）。
             key = str(self.storage_dir.resolve())
             first_look = key not in _RECOVERED_STORES
-            self.outbox.recover_interrupted(abandoned=first_look)
+            self.outbox, quarantined = open_or_recover(
+                self.storage_dir, recover_interrupted=first_look)
+            if quarantined is not None:
+                log_line("feedback outbox open: phase=outbox_open category=recovered isolated=1", "WARNING")
+            # 恢复动作必须与打开/隔离共用同一跨进程锁，避免另一实例在此间隙
+            # 把仍由上传线程持有的记录重置为 response_unknown。
             # 回收成功之后才登记：数据库此刻被锁住而失败的话，下次打开还要再试一次，
             # 否则被杀进程留下的 submitting 行要一直等到租约过期才出现在待处理列表里。
             _RECOVERED_STORES.add(key)
@@ -682,7 +688,9 @@ class FeedbackDialog(_TitleDragDialog):
             # Selection restores bytes only; upload still requires an explicit click.
             if pending_index:
                 self.history.setCurrentIndex(pending_index)
-        except Exception:
+        except Exception as exc:
+            log_line("feedback outbox open: phase=outbox_open category=%s isolated=0" %
+                     _outbox_open_category(exc), "WARNING")
             self.last_error = "configuration_or_storage_unavailable"
             self.status.setText("反馈服务或本地存储尚未就绪，暂不能上传。原有“导出诊断包”仍可使用。")
         self._update_enabled()

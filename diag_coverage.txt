@@ -29,6 +29,10 @@
 
 # 本轮 FinderInfo 修复位于候选 DMG 的构建与验证工具；客户端运行时没有新增独立运行态。
 # 其余本轮产品模块改动分别按现有诊断通路申报，避免把已发布 v1.4.121 的登记拿来覆盖新候选。
+version 1.4.123
+# 本版调整目标价通知投递、反馈数据库恢复并移除本机撤回入口；
+# 目标价通知与队列状态由 runtime.json 和 targets.json 输出，反馈上传、回执及清理仍由
+# feedback.json、feedback_ui.json 与 debug.log 记录；相关模块已由既有诊断导出面覆盖。
 version 1.4.122
 skip sf_quote_loop 纯轮询调度与重试计算，无独立持久运行态；行情结果、失败计数和降级原因由 runtime.json 的 quote/minute 分组与 debug.log 输出。
 skip sf_target_tick_store SQLite 队列不由诊断导出直接打开；队列现场由 targets.json 的 tick_queue 输出，磁盘队列只读 stat 和降级计数沿既有通路保留。

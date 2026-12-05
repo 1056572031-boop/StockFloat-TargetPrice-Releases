@@ -42,7 +42,7 @@ class ReleaseCloseoutTests(SFCase):
         for name in names:
             path = archive / name
             if name == "post_release.json":
-                path.write_text(json.dumps({"archive_label": label}), encoding="utf-8")
+                path.write_text(json.dumps({"version": "1.4.121", "archive_label": label}), encoding="utf-8")
             else:
                 path.write_text(name + "\n", encoding="utf-8")
             entries.append({
@@ -93,9 +93,105 @@ class ReleaseCloseoutTests(SFCase):
             self.check(root, state, quality, readback, click)
         self.assertTrue(evidence.is_file())
 
+    def test_check_refuses_duplicate_archive_entries(self):
+        root, state, quality, readback, click, _, index = self.fixture()
+        data = json.loads(index.read_text(encoding="utf-8"))
+        data["files"].append(dict(data["files"][0]))
+        index.write_text(json.dumps(data), encoding="utf-8")
+        with self.assertRaisesRegex(release_closeout.CloseoutError, "duplicate archive evidence"):
+            self.check(root, state, quality, readback, click)
+
+    def test_check_requires_declared_followup_log_to_be_indexed_and_hash_bound(self):
+        root, state, quality, readback, click, evidence, index = self.fixture()
+        followup = evidence.with_name("followup.log")
+        followup.write_text("followup\n", encoding="utf-8")
+        receipt = {"version": "1.4.121", "archive_label": None, "followup_log": {
+            "path": "followup.log", "sha256": hashlib.sha256(followup.read_bytes()).hexdigest()}}
+        evidence.write_text(json.dumps(receipt), encoding="utf-8")
+        data = json.loads(index.read_text(encoding="utf-8"))
+        for entry in data["files"]:
+            if entry["to"].endswith("post_release.json"):
+                entry["sha256"] = hashlib.sha256(evidence.read_bytes()).hexdigest()
+        index.write_text(json.dumps(data), encoding="utf-8")
+        with self.assertRaisesRegex(release_closeout.CloseoutError, "missing required archive evidence"):
+            self.check(root, state, quality, readback, click)
+        data["files"].append({
+            "to": "outputs/release-candidates/v1.4.121/followup.log",
+            "sha256": hashlib.sha256(followup.read_bytes()).hexdigest(),
+        })
+        index.write_text(json.dumps(data), encoding="utf-8")
+        result = self.check(root, state, quality, readback, click)
+        self.assertIn("followup.log", " ".join(result["archive"]["files"]))
+
+    def test_check_rejects_followup_alias_and_wrong_receipt_version(self):
+        root, state, quality, readback, click, evidence, index = self.fixture()
+        data = {"version": "1.4.121", "archive_label": None,
+                "followup_log": {"path": "publish.log", "sha256": "0" * 64}}
+        evidence.write_text(json.dumps(data), encoding="utf-8")
+        index_data = json.loads(index.read_text(encoding="utf-8"))
+        for entry in index_data["files"]:
+            if entry["to"].endswith("post_release.json"):
+                entry["sha256"] = hashlib.sha256(evidence.read_bytes()).hexdigest()
+        index.write_text(json.dumps(index_data), encoding="utf-8")
+        with self.assertRaisesRegex(release_closeout.CloseoutError, "unsafe followup"):
+            self.check(root, state, quality, readback, click)
+        data["version"] = "1.4.120"
+        data.pop("followup_log")
+        evidence.write_text(json.dumps(data), encoding="utf-8")
+        for entry in index_data["files"]:
+            if entry["to"].endswith("post_release.json"):
+                entry["sha256"] = hashlib.sha256(evidence.read_bytes()).hexdigest()
+        index.write_text(json.dumps(index_data), encoding="utf-8")
+        with self.assertRaisesRegex(release_closeout.CloseoutError, "is for version"):
+            self.check(root, state, quality, readback, click)
+
+        root, state, quality, readback, click, _, index = self.fixture()
+        target = root / "index-target.json"
+        target.write_bytes(index.read_bytes())
+        index.unlink()
+        index.symlink_to(target)
+        with self.assertRaisesRegex(release_closeout.CloseoutError, "unsafe archive index path"):
+            self.check(root, state, quality, readback, click)
+
+    def test_check_refuses_missing_index_and_invalid_or_mismatched_followup_hash(self):
+        root, state, quality, readback, click, _, index = self.fixture()
+        index.unlink()
+        with self.assertRaisesRegex(release_closeout.CloseoutError, "missing archive index"):
+            self.check(root, state, quality, readback, click)
+
+        root, state, quality, readback, click, evidence, index = self.fixture()
+        followup = evidence.with_name("followup.log")
+        followup.write_text("followup\\n", encoding="utf-8")
+        index_data = json.loads(index.read_text(encoding="utf-8"))
+
+        def write_receipt(declared_sha):
+            evidence.write_text(json.dumps({
+                "version": "1.4.121", "archive_label": None,
+                "followup_log": {"path": "followup.log", "sha256": declared_sha},
+            }), encoding="utf-8")
+            for entry in index_data["files"]:
+                if entry["to"].endswith("post_release.json"):
+                    entry["sha256"] = hashlib.sha256(evidence.read_bytes()).hexdigest()
+            index.write_text(json.dumps(index_data), encoding="utf-8")
+
+        for declared_sha in (None, 7, "short"):
+            with self.subTest(declared_sha=declared_sha):
+                write_receipt(declared_sha)
+                with self.assertRaisesRegex(release_closeout.CloseoutError,
+                                            "no valid followup_log.sha256"):
+                    self.check(root, state, quality, readback, click)
+
+        index_data["files"].append({
+            "to": "outputs/release-candidates/v1.4.121/followup.log",
+            "sha256": hashlib.sha256(followup.read_bytes()).hexdigest(),
+        })
+        write_receipt("0" * 64)
+        with self.assertRaisesRegex(release_closeout.CloseoutError, "followup log hash mismatch"):
+            self.check(root, state, quality, readback, click)
+
     def test_check_uses_labeled_archive_folder(self):
         root, state, quality, readback, click, evidence, _ = self.fixture(label="stable")
-        evidence.write_text('{"archive_label":"stable"}', encoding="utf-8")
+        evidence.write_text('{"version":"1.4.121","archive_label":"stable"}', encoding="utf-8")
         index = root / "outputs/release-candidates/archive-index.json"
         data = json.loads(index.read_text(encoding="utf-8"))
         for entry in data["files"]:
@@ -107,7 +203,7 @@ class ReleaseCloseoutTests(SFCase):
 
     def test_check_rejects_mismatched_labeled_archive_receipt(self):
         root, state, quality, readback, click, evidence, index = self.fixture(label="stable")
-        evidence.write_text('{"archive_label":"beta"}', encoding="utf-8")
+        evidence.write_text('{"version":"1.4.121","archive_label":"beta"}', encoding="utf-8")
         data = json.loads(index.read_text(encoding="utf-8"))
         for entry in data["files"]:
             if entry["to"].endswith("post_release.json"):

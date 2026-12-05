@@ -14,6 +14,7 @@ import time
 import unicodedata
 import uuid
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from sf_constants import (BG_MODE_DEFAULT, CONFIG_BACKUP_PATH, CONFIG_PATH,
                           CONFIG_SCHEMA_VERSION, DEFAULT_STOCK, LAST_QUOTE_PATH,
                           LEGACY_CONFIG_PATH, MAX_H, MIN_H)
@@ -1020,6 +1021,46 @@ def expect_alerts_unchanged(code, alerts):
 
 TARGET_NOTIFICATION_OUTBOX_MAX = 1024
 _TARGET_NOTIFICATION_OUTBOX_KEY = "target_notification_outbox"
+TARGET_NOTIFICATION_LEASE_SEC = 45
+_LEASE_KEYS = ("delivery_lease_token", "delivery_lease_owner", "delivery_lease_until")
+_LEASE_TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+def _utc_lease_time(value):
+    if not isinstance(value, datetime) or value.tzinfo is None:
+        raise ValueError("lease time must include a timezone")
+    return value.astimezone(timezone.utc)
+
+
+def _lease_expired(event, now):
+    stamp = event.get("delivery_lease_until")
+    if stamp is None:
+        return True
+    if not isinstance(stamp, str):
+        raise ConfigUnreadableError("invalid notification lease")
+    try:
+        expiry = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ConfigUnreadableError("invalid notification lease") from exc
+    if expiry.tzinfo is None:
+        raise ConfigUnreadableError("invalid notification lease")
+    return expiry.astimezone(timezone.utc) <= _utc_lease_time(now)
+
+
+def _valid_lease_owner(owner):
+    return isinstance(owner, str) and bool(_LEASE_TOKEN_RE.fullmatch(owner))
+
+
+def _event_with_lease(event, *, owner, now, lease_seconds):
+    if type(lease_seconds) is not int or lease_seconds <= 0 or not _valid_lease_owner(owner):
+        raise ValueError("invalid notification lease request")
+    event = dict(event)
+    token = uuid.uuid4().hex
+    event["delivery_lease_token"] = token
+    event["delivery_lease_owner"] = owner
+    event["delivery_lease_until"] = (_utc_lease_time(now) + timedelta(seconds=lease_seconds)).isoformat()
+    return event
+
 
 
 def _outbox_base():
@@ -1049,6 +1090,100 @@ def _validated_outbox(value):
             raise ConfigUnreadableError("invalid or duplicate notification event id")
         ids.add(event_id)
     return value
+
+
+def claim_target_notification_outbox(event_id, *, owner, now, lease_seconds=TARGET_NOTIFICATION_LEASE_SEC):
+    """Atomically lease one durable notification event to one process."""
+    if not isinstance(event_id, str) or not event_id.strip():
+        return None
+    try:
+        replacement = None
+        with config_transaction():
+            old = _outbox_base()
+            version = old.get("version", 1)
+            if isinstance(version, int) and version > CONFIG_SCHEMA_VERSION:
+                return None
+            events = _validated_outbox(old.get(_TARGET_NOTIFICATION_OUTBOX_KEY, []))
+            for index, event in enumerate(events):
+                if event["id"] != event_id:
+                    continue
+                if not _lease_expired(event, now):
+                    return None
+                replacement = _event_with_lease(event, owner=owner, now=now, lease_seconds=lease_seconds)
+                updated = dict(old)
+                updated[_TARGET_NOTIFICATION_OUTBOX_KEY] = [
+                    replacement if item["id"] == event_id else item for item in events
+                ]
+                _backup_config()
+                _atomic_write_json(_config_write_path(), updated)
+                return dict(replacement)
+        return None
+    except Exception as exc:
+        log_line("claim_target_notification_outbox FAILED: %r" % (exc,), "ERROR")
+        return None
+
+
+def complete_target_notification_outbox(event_id, *, lease_token, outcome, now):
+    """Conditionally complete a leased notification without overwriting a taker."""
+    if (not isinstance(event_id, str) or not event_id.strip()
+            or not isinstance(lease_token, str) or not _LEASE_TOKEN_RE.fullmatch(lease_token)
+            or outcome not in ("success", "expired", "retry")):
+        return False
+    try:
+        with config_transaction():
+            old = _outbox_base()
+            version = old.get("version", 1)
+            if isinstance(version, int) and version > CONFIG_SCHEMA_VERSION:
+                return False
+            events = _validated_outbox(old.get(_TARGET_NOTIFICATION_OUTBOX_KEY, []))
+            matched = next((event for event in events if event["id"] == event_id), None)
+            if matched is None or matched.get("delivery_lease_token") != lease_token:
+                return False
+            if outcome in ("success", "expired"):
+                remaining = [event for event in events if event["id"] != event_id]
+            else:
+                released = dict(matched)
+                for key in _LEASE_KEYS:
+                    released.pop(key, None)
+                remaining = [released if event["id"] == event_id else event for event in events]
+            updated = dict(old)
+            updated[_TARGET_NOTIFICATION_OUTBOX_KEY] = remaining
+            _backup_config()
+            _atomic_write_json(_config_write_path(), updated)
+            return True
+    except Exception as exc:
+        log_line("complete_target_notification_outbox FAILED: %r" % (exc,), "ERROR")
+        return False
+
+
+def release_expired_target_notification_leases(*, now):
+    """Release only expired durable notification leases and return the count."""
+    try:
+        with config_transaction():
+            old = _outbox_base()
+            version = old.get("version", 1)
+            if isinstance(version, int) and version > CONFIG_SCHEMA_VERSION:
+                return 0
+            events = _validated_outbox(old.get(_TARGET_NOTIFICATION_OUTBOX_KEY, []))
+            changed = 0
+            updated_events = []
+            for event in events:
+                if event.get("delivery_lease_token") and _lease_expired(event, now):
+                    event = dict(event)
+                    for key in _LEASE_KEYS:
+                        event.pop(key, None)
+                    changed += 1
+                updated_events.append(event)
+            if not changed:
+                return 0
+            updated = dict(old)
+            updated[_TARGET_NOTIFICATION_OUTBOX_KEY] = updated_events
+            _backup_config()
+            _atomic_write_json(_config_write_path(), updated)
+            return changed
+    except Exception as exc:
+        log_line("release_expired_target_notification_leases FAILED: %r" % (exc,), "ERROR")
+        return 0
 
 
 def load_target_notification_outbox():

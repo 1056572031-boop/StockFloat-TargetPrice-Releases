@@ -14,6 +14,7 @@ import inspect
 import traceback
 import platform
 import tempfile
+import uuid
 from pathlib import Path
 
 # ---- v1.4.5 启动位置守卫：必须在 PyQt6 之前（旧副本从 /tmp 误启动会在
@@ -206,6 +207,7 @@ from sf_constants import (ANIM_LARGE_MS, ANIM_LARGE_PCT, ANIM_NORMAL_MS, ANIM_TI
 
 # ---- 模块化拆分「目标价」功能（v6 Step 4/6/7） ----
 from targets import (evaluate_tick, recover_alerts, expired, drop_expired,
+                     notification_event_expired,
                      bell_bubble_rows,
                      _beijing_now, _clear_dt, STATE_HIT,
                      roll_alerts_to_trading_day)
@@ -1506,8 +1508,9 @@ class FloatWindow(GlassMixin, RenderMixin, QWidget):
                 self._target_ticks = TargetTickBuffer()
                 QTimer.singleShot(0, self._show_target_store_unavailable)
         self._target_tick_publishers = 0
-        self._target_notification_results: queue.SimpleQueue[tuple[str, bool]] = queue.SimpleQueue()
+        self._target_notification_results: queue.SimpleQueue[tuple[str, str, bool]] = queue.SimpleQueue()
         self._target_notification_inflight = {}
+        self._target_notification_owner = uuid.uuid4().hex
         self._target_notification_acks = set()
         self._target_notification_denied_since: dict[str, float] = {}
         self._target_read_busy_since: float | None = None
@@ -6636,7 +6639,7 @@ QMenu::separator {
                 name = quote.get("name", "")
                 events = [{"id": uuid.uuid4().hex, "code": code,
                            "title": target_notification_title(name, code),
-                           "body": item["text"],
+                           "body": item["text"], "session_date": item["session_date"],
                            "semantic_key": semantic_key(item["direction"], item["target"], code)}
                           for item in fired]
                 with sf_config.expect_alerts_unchanged(code, stored):
@@ -6788,7 +6791,7 @@ QMenu::separator {
             name = self.quote.get("name") if self.quote else ""
         return [{"id": uuid.uuid4().hex, "code": self.code,
                  "title": target_notification_title(name, self.code),
-                 "body": item["text"],
+                 "body": item["text"], "session_date": item["session_date"],
                  "semantic_key": semantic_key(item["direction"], item["target"], self.code)}
                 for item in reminders]
 
@@ -6821,71 +6824,101 @@ QMenu::separator {
                             self._alerts = sf_config.load_alerts(code)
             except Exception as exc:
                 log_line("target startup retry failed: %r" % (exc,), "WARNING")
+            if self._target_startup_retry is not None:
+                # 提交结果尚未被持久确认时，既不投递也不认领；否则认领写入的
+                # lease 字段会改变事件快照，使下一轮精确同步无法完成。
+                return
         results = self._target_notification_results
         inflight = self._target_notification_inflight
-        acks = self._target_notification_acks
+        owner = self._target_notification_owner
+        now = time.monotonic()
         denied_since = getattr(self, "_target_notification_denied_since", None)
         if denied_since is None:
             denied_since = {}
             self._target_notification_denied_since = denied_since
         while True:
             try:
-                event_id, success = results.get_nowait()
+                event_id, lease_token, success = results.get_nowait()
             except queue.Empty:
                 break
-            if success:
-                inflight.pop(event_id, None)
-                acks.add(event_id)
-        if acks and sf_config.ack_target_notification_outbox(list(acks)):
-            acks.clear()
+            current = inflight.get(event_id)
+            if current is None or current[1] != lease_token:
+                continue
+            outcome = "success" if success else "retry"
+            if sf_config.complete_target_notification_outbox(
+                    event_id, lease_token=lease_token, outcome=outcome,
+                    now=datetime.datetime.now(datetime.timezone.utc)):
+                if success:
+                    inflight.pop(event_id, None)
+                else:
+                    # 完成失败回调后立即释放持久租约，但保留窗口内退避，
+                    # 防止同一轮 drain 重新认领并重复发送。
+                    inflight[event_id] = (now + 30.0, "")
+        now = time.monotonic()
+        current_time = _beijing_now()
+        sf_config.release_expired_target_notification_leases(
+            now=datetime.datetime.now(datetime.timezone.utc))
         try:
             events = sf_config.load_target_notification_outbox()
         except Exception as exc:
             log_line("target notification outbox read failed: %r" % (exc,), "WARNING")
             return
-        now = time.monotonic()
         for event in events:
             event_id = event["id"]
-            if event_id in acks or now < inflight.get(event_id, 0):
+            if notification_event_expired(event, current_time):
+                claimed = sf_config.claim_target_notification_outbox(
+                    event_id, owner=owner, now=datetime.datetime.now(datetime.timezone.utc),
+                    lease_seconds=sf_config.TARGET_NOTIFICATION_LEASE_SEC)
+                if claimed is not None:
+                    sf_config.complete_target_notification_outbox(
+                        event_id, lease_token=claimed["delivery_lease_token"], outcome="expired",
+                        now=datetime.datetime.now(datetime.timezone.utc))
                 continue
-            if not sf_config.sync_target_notification_outbox([event]):
+            current = inflight.get(event_id)
+            if now < (current or (0.0, ""))[0]:
                 continue
-            inflight[event_id] = now + 30.0
-            def completed(success, event_id=event_id, results=results):
-                results.put((event_id, bool(success)))
+            # 同一窗口对 denied 的再次确认复用自己的有效租约；其他实例
+            # 仍只能等租约到期后认领，避免跨进程重复投递。
+            if (current is not None and current[1] and
+                    event.get("delivery_lease_owner") == owner and
+                    event.get("delivery_lease_token") == current[1]):
+                claimed = event
+            else:
+                claimed = sf_config.claim_target_notification_outbox(
+                    event_id, owner=owner, now=datetime.datetime.now(datetime.timezone.utc),
+                    lease_seconds=sf_config.TARGET_NOTIFICATION_LEASE_SEC)
+            if claimed is None:
+                continue
+            lease_token = claimed["delivery_lease_token"]
+            inflight[event_id] = (now + 30.0, lease_token)
+            def completed(success, event_id=event_id, lease_token=lease_token, results=results):
+                results.put((event_id, lease_token, bool(success)))
                 try:
                     self.target_notification_wakeup.emit()
                 except RuntimeError:
                     pass
             try:
-                outcome = _notify_deliver(event["title"], "", event["body"], event["semantic_key"],
+                outcome = _notify_deliver(claimed["title"], "", claimed["body"], claimed["semantic_key"],
                                           on_click=self._restore_window, on_complete=completed)
             except Exception as exc:
+                inflight.pop(event_id, None)
+                sf_config.complete_target_notification_outbox(
+                    event_id, lease_token=lease_token, outcome="retry",
+                    now=datetime.datetime.now(datetime.timezone.utc))
                 log_line("target notification delivery failed: %r" % (exc,), "WARNING")
                 continue
             if outcome != "denied":
                 denied_since.pop(event_id, None)
                 continue
-            # 用户在系统里关掉了通知：deliver 直接返回 "denied"，不会再调用 on_complete。
-            # 这是用户的选择，不重试；否则事件永远留在外发清单里，每 30 秒重写一次配置备份，
-            # 还会在日后重新开启通知时补弹早已过时的提醒。
-            # 但单次 denied 不可信：用户刚在系统设置里重新开启通知时，授权缓存还停在旧的 denied，
-            # 第一次查询仍答 denied，系统回调到达后才变 authorized（实测）。所以要求 sf_notify
-            # 记录的真实 denied 答复，其发问时刻晚于本事件首次观察；只有 deliver 的返回值、
-            # 没有这条时间证据时，继续保留事件。起作用的是 answer_at > first；
-            # 间隔条款只是兜底下限（同一事件两次评估本来就被 inflight 的 30 秒隔开）。
-            # 已知残余窗口：用户恰在“首次观察那一拍的查询已答完”与“下一拍”之间重新开启通知，
-            # 下一拍拿到的仍是粘滞的旧 denied，这条事件会被确认删除（约 30 秒窗口，
-            # 代价是一条本就在通知关闭期间命中的横幅没有补弹；彩虹与气泡不受影响）。
             first = denied_since.setdefault(event_id, now)
             answer, answer_at = _notify_authorization_answer()
             if (now - first >= TARGET_NOTIFICATION_DENIED_CONFIRM_SEC and
                     answer == "denied" and answer_at > first):
                 denied_since.pop(event_id, None)
                 inflight.pop(event_id, None)
-                acks.add(event_id)
-        if acks and sf_config.ack_target_notification_outbox(list(acks)):
-            acks.clear()
+                sf_config.complete_target_notification_outbox(
+                    event_id, lease_token=lease_token, outcome="expired",
+                    now=datetime.datetime.now(datetime.timezone.utc))
 
     def _evaluate_targets(self, price):
         """行情 tick：对 pending 目标价判定越线；命中即通知 + 彩虹 + 持久化。"""

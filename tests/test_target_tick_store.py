@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from sf_quote import QuoteData
+import sf_target_tick_store as tick_store
 from sf_target_tick_store import CapacityError, TargetTickStore
 from tests._base import SFCase
 
@@ -80,6 +81,19 @@ class TargetTickStoreTests(SFCase):
             store.acknowledge("sh600183", [records[0].id])
         with TargetTickStore(self.path) as store:
             self.assertEqual(store.read("sh600183"), [])
+
+    def test_quarantine_prune_suffixes_destination_when_staging_name_exists(self):
+        for index in range(tick_store.QUARANTINE_KEEP + 1):
+            (self.path.parent / (self.path.name + ".corrupt-" + ("%032x" % index))).write_bytes(b"bad")
+        staging = Path(self.directory.name) / tick_store._QUARANTINE_DIRNAME  # discipline-ok(R5): 与生产隔离目录同源，验证归档不覆盖。
+        staging.mkdir(exist_ok=True)
+        existing = staging / (self.path.name + ".corrupt-" + ("%032x" % 0))
+        existing.write_bytes(b"preserve")
+        with mock.patch("sf_target_tick_store.tempfile.gettempdir", return_value=self.directory.name), \
+                mock.patch("sf_target_tick_store.uuid.uuid4", return_value=type("Id", (), {"hex": "f" * 32})()):
+            tick_store._prune_quarantine(str(self.path))  # discipline-ok(R5): 直接验证私有隔离清理避免覆盖同名归档。
+        self.assertEqual(existing.read_bytes(), b"preserve")
+        self.assertTrue((staging / (existing.name + "-" + "f" * 32)).exists())
 
     def test_global_oldest_retains_stock_and_order(self):
         with TargetTickStore(self.path) as store:

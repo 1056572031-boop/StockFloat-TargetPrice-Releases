@@ -67,10 +67,11 @@ class ReleaseLockCleanup(SFCase):
             self.assertIn("未知参数", result.stderr)
             self.assertFalse(self.lock.exists())
 
-    def test_session_lock_start_time_is_normalized_before_cleanup_uses_it(self):
+    def test_session_lock_start_time_preserves_ps_interior_spacing_before_cleanup_uses_it(self):
         text = (ROOT / "build_release.sh").read_text(encoding="utf-8")
-        self.assertIn('SESSION_LOCK_STARTED="$(ps -p "$SESSION_LOCK_PID" -o lstart= 2>/dev/null | xargs)"', text)
-        self.assertNotIn("SESSION_LOCK_STARTED=\"$(ps -p \"$SESSION_LOCK_PID\" -o lstart= 2>/dev/null | tr -d '\\n')\"", text)
+        self.assertIn("SESSION_LOCK_STARTED=\"$(ps -p \"$SESSION_LOCK_PID\" -o lstart= 2>/dev/null | "
+                      "\"$VENV_PY\" -c 'import sys; print(sys.stdin.read().strip())')\"", text)
+        self.assertNotIn(' | xargs)', text)
 
     def test_dead_owner_pid_is_reclaimed_but_live_owner_is_preserved(self):
         child = subprocess.Popen(["/usr/bin/true"])

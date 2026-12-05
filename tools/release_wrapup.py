@@ -135,6 +135,26 @@ def folder_name(version: str, label: str | None) -> str:
         raise WrapupError(str(exc)) from exc
 
 
+def source_evidence_path(tree: Path, path: Path) -> Path:
+    """Return one regular evidence file physically contained by the release tree."""
+    try:
+        relative = path.relative_to(tree)
+    except ValueError as exc:
+        raise WrapupError("evidence source escapes release tree: " + str(path)) from exc
+    current = tree
+    for part in relative.parts:
+        current /= part
+        if current.is_symlink():
+            raise WrapupError("evidence source must not contain a symlink: " + str(relative))
+    try:
+        path.resolve(strict=True).relative_to(tree.resolve())
+    except (OSError, ValueError) as exc:
+        raise WrapupError("evidence source escapes release tree: " + str(relative)) from exc
+    if not path.is_file():
+        raise WrapupError("missing evidence file: " + str(relative))
+    return path
+
+
 def plan_archive(tree: Path, version: str, label: str | None = None) -> list[tuple[Path, str]]:
     """(source file, destination name inside the archive folder) for every file to keep."""
     folder = tree / ARCHIVE_DIR / folder_name(version, label)
@@ -155,10 +175,30 @@ def plan_archive(tree: Path, version: str, label: str | None = None) -> list[tup
     complete = find_complete(tree, version, read_json(candidate).get("artifact_fingerprint"))
     files = [candidate, manifest, complete, manifest_of(complete)]
     files += [folder / name for name in COMPANIONS]
+    followup = (receipt.get("followup_log") or {}).get("path")
+    if followup:
+        followup_relative = PurePosixPath(followup)
+        if (followup_relative.is_absolute() or followup_relative.as_posix() != followup
+                or len(followup_relative.parts) != 1
+                or followup in COMPANIONS):
+            raise WrapupError("unsafe followup log path in post_release.json")
+        declared_sha = (receipt.get("followup_log") or {}).get("sha256")
+        if not isinstance(declared_sha, str) or len(declared_sha) != 64:
+            raise WrapupError("post_release.json carries no valid followup_log.sha256")
+        followup_file = folder / followup
+        if not followup_file.is_file() or followup_file.is_symlink():
+            raise WrapupError("missing evidence files: " + followup)
+        if sha256_file(followup_file) != declared_sha:
+            raise WrapupError("followup log hash mismatch")
+        files.append(followup_file)
     missing = [p.name for p in files if not p.is_file()]
     if missing:
         raise WrapupError("missing evidence files: " + ", ".join(missing))
-    return [(p, p.name) for p in files]
+    source_files = [(source_evidence_path(tree, p), p.name) for p in files]
+    names = [name for _, name in source_files]
+    if len(names) != len(set(names)):
+        raise WrapupError("duplicate evidence path in archive plan")
+    return source_files
 
 
 def dump_index(index: dict[str, Any]) -> str:
@@ -172,16 +212,37 @@ def archive(repo: Path, tree: Path, version: str, apply: bool, label: str | None
     label: a same-version re-release archives into vX.Y.Z-label next to the earlier vX.Y.Z folder,
     which is never overwritten."""
     plan = plan_archive(tree, version, label)
+    index_path = _safe_archive_index_path(repo)
+    repo_real = repo.resolve()
+    archive_root = repo / ARCHIVE_DIR
+    if archive_root.is_symlink():
+        raise WrapupError("unsafe archive root path: " + ARCHIVE_DIR)
     name_of_folder = folder_name(version, label)
-    folder = repo / ARCHIVE_DIR / name_of_folder
-    index_path = repo / ARCHIVE_DIR / INDEX_NAME
+    folder = archive_root / name_of_folder
+    component = archive_root
+    for part in PurePosixPath(name_of_folder).parts:
+        component /= part
+        if component.is_symlink():
+            raise WrapupError("unsafe archive directory path: " + str(component.relative_to(repo)))
     index = read_json(index_path)
+    indexed_paths = [entry.get("to") for entry in index.get("files", []) if isinstance(entry, dict)]
+    target_prefix = "%s/%s/" % (ARCHIVE_DIR, name_of_folder)
+    target_paths = [path for path in indexed_paths if isinstance(path, str) and path.startswith(target_prefix)]
+    if len(target_paths) != len(set(target_paths)):
+        raise WrapupError("archive index contains duplicate evidence paths for " + name_of_folder)
     known = {entry["to"]: entry["sha256"] for entry in index["files"]}
     work = []
     for source, name in plan:
         digest = sha256_file(source)
         dest = folder / name
         to = "%s/%s/%s" % (ARCHIVE_DIR, name_of_folder, name)
+        if dest.is_symlink():
+            raise WrapupError("archived evidence destination must not be a symlink: " + to)
+        resolved_parent = dest.parent.resolve(strict=False)
+        try:
+            resolved_parent.relative_to(repo_real)
+        except ValueError as exc:
+            raise WrapupError("unsafe archived evidence destination: " + to) from exc
         if dest.exists() and sha256_file(dest) != digest:
             raise WrapupError("%s already exists with different bytes; it is never overwritten" % to)
         if known.get(to, digest) != digest:
@@ -428,9 +489,22 @@ def archive_path(repo: Path, relative: str) -> Path:
     return path
 
 
+def _safe_archive_index_path(repo: Path) -> Path:
+    relative = PurePosixPath(ARCHIVE_DIR) / INDEX_NAME
+    path = repo / relative
+    current = repo
+    for part in relative.parts:
+        current /= part
+        if current.is_symlink():
+            raise WrapupError("unsafe archive index path: " + relative.as_posix())
+    if not path.is_file():
+        raise WrapupError("missing archive index: " + relative.as_posix())
+    return path
+
+
 def archive_commit_paths(repo: Path, version: str, label: str | None = None) -> list[str]:
     """Return the exact commit scope for one version's archive, fail-closed."""
-    index_path = repo / ARCHIVE_DIR / INDEX_NAME
+    index_path = _safe_archive_index_path(repo)
     index = read_json(index_path)
     try:
         folder_name = release_identity.archive_folder_name(version, label)
@@ -442,18 +516,54 @@ def archive_commit_paths(repo: Path, version: str, label: str | None = None) -> 
         if not isinstance(entry, dict) or not isinstance(entry.get("to"), str):
             continue
         relative = entry["to"]
+        candidate = PurePosixPath(relative)
+        if (candidate.is_absolute() or candidate.as_posix() != relative
+                or ".." in candidate.parts or "." in candidate.parts):
+            raise WrapupError("unsafe archived evidence path: " + relative)
+        if not relative.startswith(folder):
+            continue
         archive_path(repo, relative)
-        if relative.startswith(folder):
-            entries.append(entry)
+        entries.append(entry)
     if not entries:
         raise WrapupError("archive index has no entries for %s" % folder_name)
     expected_paths = {folder + template.format(version=version) for template in ARCHIVE_REQUIRED_FILES}
-    actual_paths = {entry["to"] for entry in entries}
-    if actual_paths != expected_paths:
+    actual_paths = [entry["to"] for entry in entries]
+    if len(actual_paths) != len(set(actual_paths)):
+        raise WrapupError("archive index contains duplicate evidence paths for " + folder_name)
+    actual = set(actual_paths)
+    if not expected_paths.issubset(actual):
         raise WrapupError("missing required archive evidence for %s" % folder_name)
-    receipt = read_json(archive_path(repo, folder + "post_release.json"))
-    if receipt.get("archive_label") != label:
-        raise WrapupError("archive label %r does not match %r" % (receipt.get("archive_label"), label))
+    receipt_path = folder + "post_release.json"
+    receipt_entry = next((entry for entry in entries if entry["to"] == receipt_path), None)
+    if receipt_entry is None:
+        raise WrapupError("missing archived evidence: " + receipt_path)
+    receipt_file = archive_path(repo, receipt_path)
+    receipt_data = read_json(receipt_file)
+    if receipt_data.get("version") != version:
+        raise WrapupError("post_release.json is for version %r, not %s"
+                          % (receipt_data.get("version"), version))
+    if receipt_data.get("archive_label") != label:
+        raise WrapupError("post_release.json carries archive label %r but %r was asked for"
+                          % (receipt_data.get("archive_label"), label))
+    followup = (receipt_data.get("followup_log") or {}).get("path")
+    if followup:
+        candidate = PurePosixPath(followup)
+        if (candidate.is_absolute() or candidate.as_posix() != followup or len(candidate.parts) != 1
+                or followup in COMPANIONS):
+            raise WrapupError("unsafe followup log path in post_release.json")
+        followup_relative = folder + followup
+        if followup_relative not in actual:
+            raise WrapupError("followup log is not indexed: " + followup_relative)
+        declared_sha = (receipt_data.get("followup_log") or {}).get("sha256")
+        if not isinstance(declared_sha, str) or len(declared_sha) != 64:
+            raise WrapupError("post_release.json carries no valid followup_log.sha256")
+        followup_path = archive_path(repo, followup_relative)
+        if sha256_file(followup_path) != declared_sha:
+            raise WrapupError("followup log hash mismatch")
+        expected_paths.add(followup_relative)
+    actual_path_set = {entry["to"] for entry in entries}
+    if actual_path_set != expected_paths:
+        raise WrapupError("missing required archive evidence for %s" % folder_name)
     paths = [ARCHIVE_DIR + "/" + INDEX_NAME]
     for entry in entries:
         relative = entry["to"]
@@ -461,8 +571,8 @@ def archive_commit_paths(repo: Path, version: str, label: str | None = None) -> 
         if not path.is_file():
             raise WrapupError("missing archived evidence: " + relative)
         expected = entry.get("sha256")
-        actual = sha256_file(path)
-        if actual != expected:
+        actual_hash = sha256_file(path)
+        if actual_hash != expected:
             raise WrapupError("archived evidence hash mismatch: %s" % relative)
         paths.append(relative)
     return paths

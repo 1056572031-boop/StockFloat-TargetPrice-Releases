@@ -157,12 +157,67 @@ class TestArchive(ArchiveCase):
         self.assertEqual([p.name for p in self.folder.iterdir()], ["publish.log"])
         self.assertEqual(self.index_path.read_bytes(), self.index_bytes)
 
+    def test_archive_rejects_duplicate_index_paths(self):
+        self.index["files"].append({"to": w.ARCHIVE_DIR + "/v" + VER + "/old.json", "sha256": "0" * 64})
+        self.index["files"].append({"to": w.ARCHIVE_DIR + "/v" + VER + "/old.json", "sha256": "0" * 64})
+        self.index_path.write_text(w.dump_index(self.index), encoding="utf-8")
+        with self.assertRaisesRegex(w.WrapupError, "duplicate evidence paths"):
+            self.run_archive()
+
+    def test_archive_rejects_symlinked_destination(self):
+        self.folder.mkdir(parents=True)
+        target = self.root / "outside.log"
+        target.write_text("outside\n", encoding="utf-8")
+        (self.folder / "publish.log").symlink_to(target)
+        with self.assertRaisesRegex(w.WrapupError, "destination must not be a symlink"):
+            self.run_archive()
+        self.assertEqual(target.read_text(encoding="utf-8"), "outside\n")
+        self.assertEqual(self.index_path.read_bytes(), self.index_bytes)
+
+    def test_archive_rejects_unsafe_root_folder_and_resolved_destination(self):
+        alternate = self.root / "alternate-root"
+        alternate.mkdir()
+        archive_root = self.repo / w.ARCHIVE_DIR
+        archived_root = self.repo / "archived-root"
+        archive_root.rename(archived_root)
+        archive_root.symlink_to(alternate, target_is_directory=True)
+        with mock.patch.object(w, "_safe_archive_index_path", return_value=self.index_path):
+            with self.assertRaisesRegex(w.WrapupError, "unsafe archive root path"):
+                self.run_archive()
+
+        archive_root.unlink()
+        archived_root.rename(archive_root)
+        self.folder.symlink_to(alternate, target_is_directory=True)
+        with self.assertRaisesRegex(w.WrapupError, "unsafe archive directory path"):
+            self.run_archive()
+        self.folder.unlink()
+
+        real_resolve = Path.resolve
+        folder = self.repo / w.ARCHIVE_DIR / ("v" + VER)
+
+        def resolve(path, strict=False):
+            if path == folder and not strict:
+                return self.root / "outside-destination"
+            return real_resolve(path, strict=strict)
+
+        with mock.patch.object(Path, "resolve", autospec=True, side_effect=resolve):
+            with self.assertRaisesRegex(w.WrapupError, "unsafe archived evidence destination"):
+                self.run_archive()
+
     def test_index_entry_with_a_different_hash_is_never_rewritten(self):
         self.index["files"].append({"archived_at": "t1", "from": "x", "sha256": "f" * 64,
                                     "to": w.ARCHIVE_DIR + "/v" + VER + "/publish.log"})
         self.index_path.write_text(w.dump_index(self.index), encoding="utf-8")
         self.index_bytes = self.index_path.read_bytes()
         self.assert_refused("never rewritten")
+
+    def test_archive_rejects_symlinked_source_evidence(self):
+        source = self.tree / w.ARCHIVE_DIR / ("v" + VER) / "publish.log"
+        target = self.root / "outside-source.log"
+        target.write_text("outside\n", encoding="utf-8")
+        source.unlink()
+        source.symlink_to(target)
+        self.assert_refused("evidence source must not contain a symlink")
 
     def test_indexed_but_missing_file_is_copied_without_a_second_index_entry(self):
         digest = w.sha256_file(self.tree / w.ARCHIVE_DIR / ("v" + VER) / "publish.log")
@@ -194,9 +249,74 @@ class TestArchiveRefusals(ArchiveCase):
     def quality(self, suffix):
         return self.tree / ("quality-v%s%s.json" % (VER, suffix))
 
+    def test_source_evidence_path_rejects_tree_escape_resolution_escape_and_directory(self):
+        outside = self.root / "outside.json"
+        outside.write_text("outside\\n", encoding="utf-8")
+        with self.assertRaisesRegex(w.WrapupError, "evidence source escapes release tree"):
+            w.source_evidence_path(self.tree, outside)
+
+        contained = self.tree / "contained.json"
+        contained.write_text("contained\\n", encoding="utf-8")
+        escaped = self.root / "escaped.json"
+        escaped.write_text("escaped\\n", encoding="utf-8")
+        with mock.patch.object(Path, "resolve", side_effect=[escaped, self.tree.resolve()]):
+            with self.assertRaisesRegex(w.WrapupError, "evidence source escapes release tree"):
+                w.source_evidence_path(self.tree, contained)
+
+        directory = self.tree / "evidence-dir"
+        directory.mkdir()
+        with self.assertRaisesRegex(w.WrapupError, "missing evidence file: evidence-dir"):
+            w.source_evidence_path(self.tree, directory)
+
+    def test_plan_archive_refuses_followup_without_valid_bound_regular_file(self):
+        receipt = self.receipt_path()
+        data = json.loads(receipt.read_text(encoding="utf-8"))
+        followup = receipt.with_name("followup.log")
+        followup.write_text("followup\\n", encoding="utf-8")
+        for declared_sha in (None, "short"):
+            with self.subTest(declared_sha=declared_sha):
+                data["followup_log"] = {"path": "followup.log", "sha256": declared_sha}
+                self.put(w.ARCHIVE_DIR + "/v" + VER + "/post_release.json", data, self.tree)
+                self.assert_refused("no valid followup_log.sha256")
+
+        data["followup_log"]["sha256"] = w.sha256_file(followup)
+        followup.unlink()
+        self.put(w.ARCHIVE_DIR + "/v" + VER + "/post_release.json", data, self.tree)
+        self.assert_refused("missing evidence files: followup.log")
+
+        followup.symlink_to(self.root / "outside-followup.log")
+        (self.root / "outside-followup.log").write_text("outside\\n", encoding="utf-8")
+        data["followup_log"]["sha256"] = w.sha256_file(self.root / "outside-followup.log")
+        self.put(w.ARCHIVE_DIR + "/v" + VER + "/post_release.json", data, self.tree)
+        self.assert_refused("missing evidence files: followup.log")
+
+        followup.unlink()
+        followup.write_text("changed\\n", encoding="utf-8")
+        data["followup_log"]["sha256"] = "0" * 64
+        self.put(w.ARCHIVE_DIR + "/v" + VER + "/post_release.json", data, self.tree)
+        self.assert_refused("followup log hash mismatch")
+
+    def test_plan_archive_refuses_duplicate_destination_names(self):
+        receipt = self.receipt_path()
+        data = json.loads(receipt.read_text(encoding="utf-8"))
+        duplicate = receipt.with_name(self.quality("").name)
+        duplicate.write_bytes(self.quality("").read_bytes())
+        data["followup_log"] = {"path": duplicate.name, "sha256": w.sha256_file(duplicate)}
+        self.put(w.ARCHIVE_DIR + "/v" + VER + "/post_release.json", data, self.tree)
+        with self.assertRaisesRegex(w.WrapupError, "duplicate evidence path in archive plan"):
+            w.plan_archive(self.tree, VER)
+
     def test_receipt_for_another_version_is_refused(self):
         self.edit_receipt(version="0.0.1")
         self.assert_refused("is for version")
+
+    def test_archive_rejects_followup_name_that_duplicates_a_companion(self):
+        receipt = self.receipt_path()
+        data = json.loads(receipt.read_text(encoding="utf-8"))
+        publish = self.tree / w.ARCHIVE_DIR / ("v" + VER) / "publish.log"
+        data["followup_log"] = {"path": "publish.log", "sha256": w.sha256_file(publish)}
+        self.put(w.ARCHIVE_DIR + "/v" + VER + "/post_release.json", data, self.tree)
+        self.assert_refused("unsafe followup")
 
     def test_receipt_without_a_candidate_hash_is_refused(self):
         self.edit_receipt(candidate_sha256="")
@@ -981,7 +1101,7 @@ class ArchiveCommitScopeCase(WrapupCase):
         for name in self.files:
             path = self.folder / name
             if name == "post_release.json":
-                path.write_text(json.dumps({"archive_label": self.label}), encoding="utf-8")
+                path.write_text(json.dumps({"version": self.version, "archive_label": self.label}), encoding="utf-8")
             else:
                 path.write_text(name + "\\n", encoding="utf-8")
             entries.append({"to": "%s/%s/%s" % (w.ARCHIVE_DIR, folder_name, name),
@@ -1025,6 +1145,118 @@ class TestArchiveCommitScope(ArchiveCommitScopeCase):
         with self.assertRaisesRegex(w.WrapupError, "symlink"):
             w.archive_commit_paths(self.repo, self.version)
 
+    def test_strict_scope_rejects_duplicate_index_paths(self):
+        data = json.loads(self.index.read_text(encoding="utf-8"))
+        data["files"].append(dict(data["files"][0]))
+        self.index.write_text(w.dump_index(data), encoding="utf-8")
+        with self.assertRaisesRegex(w.WrapupError, "duplicate evidence paths"):
+            w.archive_commit_paths(self.repo, self.version)
+
+    def test_strict_scope_rejects_symlinked_index_parent_and_missing_receipt_entry(self):
+        archive_root = self.repo / w.ARCHIVE_DIR
+        relocated = self.repo / "relocated-archive"
+        archive_root.rename(relocated)
+        archive_root.symlink_to(relocated, target_is_directory=True)
+        with self.assertRaisesRegex(w.WrapupError, "unsafe archive index path"):
+            w.archive_commit_paths(self.repo, self.version)
+        archive_root.unlink()
+        relocated.rename(archive_root)
+
+        data = json.loads(self.index.read_text(encoding="utf-8"))
+        data["files"] = [entry for entry in data["files"]
+                         if not entry["to"].endswith("post_release.json")]
+        with mock.patch.object(w, "ARCHIVE_REQUIRED_FILES",
+                               tuple(item for item in w.ARCHIVE_REQUIRED_FILES
+                                     if item != "post_release.json")):
+            self.index.write_text(w.dump_index(data), encoding="utf-8")
+            with self.assertRaisesRegex(w.WrapupError, "missing archived evidence"):
+                w.archive_commit_paths(self.repo, self.version)
+
+        self.index.unlink()
+        with self.assertRaisesRegex(w.WrapupError, "missing archive index"):
+            w.archive_commit_paths(self.repo, self.version)
+        self.write_index()
+
+        followup = self.folder / "followup.log"
+        followup.write_text("followup\\n", encoding="utf-8")
+        receipt = self.folder / "post_release.json"
+        data = json.loads(receipt.read_text(encoding="utf-8"))
+        data["followup_log"] = {"path": "followup.log", "sha256": "short"}
+        receipt.write_text(json.dumps(data), encoding="utf-8")
+        index_data = json.loads(self.index.read_text(encoding="utf-8"))
+        index_data["files"].append({"to": "%s/v%s/followup.log" % (w.ARCHIVE_DIR, self.version),
+                                    "sha256": w.sha256_file(followup)})
+
+        def sync_receipt_entry():
+            for entry in index_data["files"]:
+                if entry["to"].endswith("post_release.json"):
+                    entry["sha256"] = w.sha256_file(receipt)
+            self.index.write_text(w.dump_index(index_data), encoding="utf-8")
+
+        sync_receipt_entry()
+        with self.assertRaisesRegex(w.WrapupError, "no valid followup_log.sha256"):
+            w.archive_commit_paths(self.repo, self.version)
+        data["followup_log"]["sha256"] = "0" * 64
+        receipt.write_text(json.dumps(data), encoding="utf-8")
+        sync_receipt_entry()
+        with self.assertRaisesRegex(w.WrapupError, "followup log hash mismatch"):
+            w.archive_commit_paths(self.repo, self.version)
+
+    def test_strict_scope_rejects_extra_index_file_and_duplicate_target_index(self):
+        extra = self.folder / "extra.json"
+        extra.write_text("extra\\n", encoding="utf-8")
+        data = json.loads(self.index.read_text(encoding="utf-8"))
+        data["files"].append({"to": "%s/v%s/extra.json" % (w.ARCHIVE_DIR, self.version),
+                              "sha256": w.sha256_file(extra)})
+        self.index.write_text(w.dump_index(data), encoding="utf-8")
+        with self.assertRaisesRegex(w.WrapupError, "missing required archive evidence"):
+            w.archive_commit_paths(self.repo, self.version)
+
+        self.write_index()
+        data = json.loads(self.index.read_text(encoding="utf-8"))
+        data["files"].append(dict(data["files"][0]))
+        self.index.write_text(w.dump_index(data), encoding="utf-8")
+        with self.assertRaisesRegex(w.WrapupError, "duplicate evidence paths"):
+            w.archive_commit_paths(self.repo, self.version)
+
+    def test_strict_scope_requires_declared_followup_log_in_index_and_hash(self):
+        label = "stable"
+        self.use_label(label)
+        followup = self.folder / "followup.log"
+        followup.write_text("followup\n", encoding="utf-8")
+        receipt = self.folder / "post_release.json"
+        receipt.write_text(json.dumps({"version": self.version, "archive_label": label, "followup_log": {
+            "path": "followup.log", "sha256": w.sha256_file(followup)}}), encoding="utf-8")
+        data = json.loads(self.index.read_text(encoding="utf-8"))
+        for entry in data["files"]:
+            if entry["to"].endswith("post_release.json"):
+                entry["sha256"] = w.sha256_file(receipt)
+        self.index.write_text(w.dump_index(data), encoding="utf-8")
+        with self.assertRaisesRegex(w.WrapupError, "followup log is not indexed"):
+            w.archive_commit_paths(self.repo, self.version, label)
+        data["files"].append({"to": "%s/v%s-%s/followup.log" % (w.ARCHIVE_DIR, self.version, label),
+                              "sha256": w.sha256_file(followup)})
+        self.index.write_text(w.dump_index(data), encoding="utf-8")
+        paths = w.archive_commit_paths(self.repo, self.version, label)
+        self.assertTrue(paths[-1].endswith("followup.log"))
+        receipt.write_text(json.dumps({"version": "0.0.1", "archive_label": label}), encoding="utf-8")
+        for entry in data["files"]:
+            if entry["to"].endswith("post_release.json"):
+                entry["sha256"] = w.sha256_file(receipt)
+        self.index.write_text(w.dump_index(data), encoding="utf-8")
+        with self.assertRaisesRegex(w.WrapupError, "is for version"):
+            w.archive_commit_paths(self.repo, self.version, label)
+        publish = self.folder / "publish.log"
+        receipt.write_text(json.dumps({"version": self.version, "archive_label": label,
+                                       "followup_log": {"path": "publish.log",
+                                                        "sha256": w.sha256_file(publish)}}), encoding="utf-8")
+        for entry in data["files"]:
+            if entry["to"].endswith("post_release.json"):
+                entry["sha256"] = w.sha256_file(receipt)
+        self.index.write_text(w.dump_index(data), encoding="utf-8")
+        with self.assertRaisesRegex(w.WrapupError, "unsafe followup"):
+            w.archive_commit_paths(self.repo, self.version, label)
+
     def test_strict_scope_refuses_invalid_label(self):
         with self.assertRaisesRegex(w.WrapupError, "归档标签"):
             w.archive_commit_paths(self.repo, self.version, label="bad/label")
@@ -1035,6 +1267,38 @@ class TestArchiveCommitScope(ArchiveCommitScopeCase):
         self.index.write_text(w.dump_index(data), encoding="utf-8")
         self.assertEqual(w.archive_commit_paths(self.repo, self.version)[0],
                          w.ARCHIVE_DIR + "/" + w.INDEX_NAME)
+
+    def test_strict_scope_ignores_missing_other_version_evidence(self):
+        data = json.loads(self.index.read_text(encoding="utf-8"))
+        other = self.repo / w.ARCHIVE_DIR / "v9.9.9" / "other.json"
+        other.parent.mkdir(parents=True)
+        other.write_text("other\n", encoding="utf-8")
+        data["files"].append({
+            "to": "%s/v9.9.9/other.json" % w.ARCHIVE_DIR,
+            "sha256": w.sha256_file(other),
+        })
+        self.index.write_text(w.dump_index(data), encoding="utf-8")
+        expected = [w.ARCHIVE_DIR + "/" + w.INDEX_NAME] + [
+            "%s/v%s/%s" % (w.ARCHIVE_DIR, self.version, name) for name in self.files
+        ]
+        self.assertEqual(w.archive_commit_paths(self.repo, self.version), expected)
+
+    def test_strict_scope_uses_archive_path_for_target_version_entries(self):
+        real_archive_path = w.archive_path
+        calls = []
+
+        def observe(repo, relative):
+            calls.append(relative)
+            return real_archive_path(repo, relative)
+
+        with mock.patch.object(w, "archive_path", side_effect=observe):
+            w.archive_commit_paths(self.repo, self.version)
+        self.assertEqual(len(calls), len(self.files) * 2 + 1)
+        self.assertTrue(all("/v%s/" % self.version in path for path in calls))
+
+    def test_archive_path_rejects_dot_segments_before_filesystem_access(self):
+        with self.assertRaisesRegex(w.WrapupError, "unsafe archived evidence path"):
+            w.archive_path(self.repo, "%s/v%s/../evil.json" % (w.ARCHIVE_DIR, self.version))
 
     def test_strict_scope_refuses_evidence_removed_after_index_validation(self):
         real_archive_path = w.archive_path
@@ -1063,7 +1327,7 @@ class TestArchiveCommitScope(ArchiveCommitScopeCase):
     def test_strict_scope_rejects_mismatched_labeled_receipt(self):
         self.use_label("stable")
         receipt = self.folder / "post_release.json"
-        receipt.write_text(json.dumps({"archive_label": "beta"}), encoding="utf-8")
+        receipt.write_text(json.dumps({"version": self.version, "archive_label": "beta"}), encoding="utf-8")
         data = json.loads(self.index.read_text(encoding="utf-8"))
         for entry in data["files"]:
             if entry["to"].endswith("post_release.json"):

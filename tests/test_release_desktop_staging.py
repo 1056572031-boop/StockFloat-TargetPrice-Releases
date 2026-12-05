@@ -86,6 +86,17 @@ class ReleaseDesktopStaging(SFCase):
         self.assertIn('trap release_summary EXIT', self.source)
         self.assertIn('exit "$result"', self.source)
 
+    def test_source_qualified_candidate_retry_does_not_reopen_state(self):
+        prepare_open = 'tools/release_state.py prepare-open --root "$PROJ" --state "$RELEASE_STATE"'
+        prepare_source = 'tools/release_state.py prepare-source --state "$RELEASE_STATE" --version "$VERSION"'
+        resumed = 'tools/release_state.py validate --root "$PROJ" --state "$RELEASE_STATE" --stage source_qualified'
+        self.assertIn('if [ "$LOCAL_ONLY" -eq 0 ] && [ "$USE_PREPARED" -eq 0 ] &&', self.source)
+        self.assertIn(resumed, self.source)
+        self.assertIn(prepare_open, self.source)
+        self.assertIn(prepare_source, self.source)
+        self.assertLess(self.source.index(resumed), self.source.index(prepare_open))
+        self.assertLess(self.source.index(prepare_open), self.source.index(prepare_source))
+
     def test_history_audit_and_its_failure_wait_precede_build_or_desktop_mutations(self):
         # The object under test is irreversible command order, not shell prose.
         audit = 'tools/public_release.py --audit-public-history'

@@ -360,8 +360,9 @@ def bind(root: Path, version: str, limitations: dict[str, list[str]], old_app: P
     evidence.atomic_json(path, value)
     write_qualification(root, value, path)
     if state is not None:
+        state_path = (Path(state) if Path(state).is_absolute() else root / Path(state)).resolve()
         try:
-            release_state.bind_candidate_evidence(root, state, path)
+            release_state.bind_candidate_evidence(root, state_path, path)
         except ValueError as exc:
             for item, content in before.items():
                 if content is None:
